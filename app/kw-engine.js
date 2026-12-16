@@ -222,6 +222,8 @@
       return { kg, feasible: true, reason };
     },
     capacity(kg, reps, rpe) { const rir = coerce(10 - (rpe == null ? 8 : rpe), 0, 5); return kg * (1.0 + (reps + rir) / 30.0); },
+    /** Reps logged at least 15% beyond the plan (only reps the person reported, never time estimates). */
+    beyondPlan(r) { return !!r.repsLogged && r.prescribedReps > 0 && r.doneReps >= Math.ceil(r.prescribedReps * 1.15); },
     newProgress(id) { return { exId: id, workingKg: null, repLevel: 0, easyStreak: 0, hardStreak: 0, skips: 0, lastEpochDay: -1, capacityKg: null, bestKg: null, history: [], lastChange: null, capped: false, ladder: 0, variedUntil: -1 }; },
     applyFeedback(prev, ex, r, loads, today, units) {
       let p = Object.assign({}, prev || WE.newProgress(ex.id));
@@ -239,14 +241,15 @@
       if (ex.loadClass === 'BODYWEIGHT' || kg == null) {
         const rpe = r.rpe == null ? 7 : r.rpe;
         if (r.tooHard || r.completion < f32(0.75)) return set({ repLevel: Math.max(0, p.repLevel - 1), lastChange: 'We\'ll ease the reps after last time.' });
-        if (rpe <= 6 && r.completion >= f32(0.999)) return set({ repLevel: Math.min(4, p.repLevel + 1), lastChange: 'Adding a few reps after an easy session.' });
+        if ((rpe <= 6 || (WE.beyondPlan(r) && rpe <= 8)) && r.completion >= f32(0.999)) return set({ repLevel: Math.min(4, p.repLevel + 1), lastChange: 'Adding a few reps after an easy session.' });
         return set({ lastChange: 'Same reps as last time.' });
       }
       const w = UnitFmt.weight(kg, units);
       const rpe = r.rpe == null ? 7 : r.rpe;
       const failed = r.tooHard || r.completion < f32(0.75) || rpe >= 10;
       const hard = rpe >= 9 || r.completion < f32(0.999);
-      const easy = rpe <= 7 && r.completion >= f32(0.999);
+      // reps logged well beyond the plan at a moderate effort are as clear a sign as an easy rating
+      const easy = (rpe <= 7 || (WE.beyondPlan(r) && rpe <= 8)) && r.completion >= f32(0.999);
       const before = p;
       const lad = (x) => x >= 1 && x <= 2;
       let out;
@@ -379,6 +382,27 @@
       return Math.min(11.0, base * (i === 'EASY' ? 0.85 : i === 'HARD' ? 1.1 : 1.0));
     },
     /** segDone: completed fraction of each segment; maps keyed by segment index (number or string). */
+    /** The bell an exercise was really worked with (see Insights.workingKg in the Android app). */
+    workingKg(kgs, reps, planned, eff) {
+      if (!kgs.length || kgs.length !== reps.length) return null;
+      const solid = kgs.map((k, i) => i).filter((i) => reps[i] > 0 && reps[i] >= (planned[i] || 0) && (eff[i] == null ? 0 : eff[i]) <= 8);
+      if (solid.length) return Math.max(...solid.map((i) => kgs[i]));
+      const byKg = new Map();
+      kgs.forEach((k, i) => byKg.set(k, (byKg.get(k) || 0) + reps[i]));
+      let best = null;
+      for (const [k, n] of byKg) if (n > 0 && (best == null || n > best[1] || (n === best[1] && k > best[0]))) best = [k, n];
+      return best ? best[0] : kgs[kgs.length - 1];
+    },
+    /** Weight lifted in one result: each set at its own bell, other reps at the result's bell; pairs count twice. */
+    volumeOf(r) {
+      const ex = find(r.exId); const bells = ex && isDouble(ex) ? 2 : 1;
+      if (r.setKgs && r.setReps && r.setKgs.length && r.setKgs.length === r.setReps.length) {
+        const sets = r.setKgs.reduce((a, k, i) => a + k * r.setReps[i], 0);
+        const other = Math.max(0, r.doneReps - r.setReps.reduce((a, x) => a + x, 0));
+        return (sets + other * (r.kg || 0)) * bells;
+      }
+      return (r.kg || 0) * r.doneReps * bells;
+    },
     summarize(plan, segDone, rpe, kgOverride, tooHard, circuitRounds, bodyweightKg, setRpe, counted) {
       rpe = rpe || {}; kgOverride = kgOverride || {}; tooHard = tooHard || []; circuitRounds = circuitRounds || {}; setRpe = setRpe || {}; counted = counted || {};
       const acc = new Map();
@@ -402,17 +426,27 @@
               else perUnit = 0.0;
               const units = s.kind === 'CIRCUIT' ? (rounds != null ? rounds : (f > 0 ? 1 : 0)) : 1.0;
               let a = acc.get(it.exId);
-              if (!a) { a = { kg: kgOverride[it.exId] != null ? kgOverride[it.exId] : it.kg, pres: 0, done: 0, best: 0, bells: isDouble(ex) ? 2 : 1, efforts: [], counted: null, speeds: [] }; acc.set(it.exId, a); }
-              if (f > 0 && kgOverride[it.exId] == null && it.kg != null) a.kg = it.kg; // a mid-workout weight change: record the bell of the last set done
+              if (!a) { a = { kg: kgOverride[it.exId] != null ? kgOverride[it.exId] : it.kg, pres: 0, done: 0, best: 0, bells: isDouble(ex) ? 2 : 1, efforts: [], counted: null, speeds: [], setKgs: [], setReps: [], setPlanned: [], setEff: [], logged: false, vol: 0 }; acc.set(it.exId, a); }
               const pres = perUnit * Math.max(units, s.kind === 'CIRCUIT' ? 0.0 : 1.0);
               a.pres += s.kind === 'CIRCUIT' ? pres : perUnit;
               const c = (s.kind === 'WORK' && s.items.length === 1) ? (counted[idx] || null) : null;
-              if (c != null && f > 0) a.done += Math.min(c.reps, perUnit * 1.5 + 2);
-              else if (s.kind === 'CIRCUIT') a.done += pres * (f > 0 ? 1.0 : 0.0);
-              else a.done += perUnit * f;
+              let doneHere;
+              // logged or counted reps replace the time-based estimate (capped so a miscount can't run away)
+              if (c != null && f > 0) doneHere = Math.min(c.reps, perUnit * 1.5 + 2);
+              else if (s.kind === 'CIRCUIT') doneHere = pres * (f > 0 ? 1.0 : 0.0);
+              else doneHere = perUnit * f;
+              a.done += doneHere;
+              // volume uses the bell this set was actually done with (mid-workout weight changes count)
+              a.vol += (it.kg != null ? it.kg : (a.kg || 0)) * doneHere * a.bells;
+              if (s.kind === 'WORK' && s.items.length === 1 && f > 0) {
+                if (it.kg != null) a.setKgs.push(it.kg);
+                a.setReps.push(roundToInt(doneHere)); a.setPlanned.push(roundToInt(perUnit)); a.setEff.push(setRpe[idx] != null ? setRpe[idx] : null);
+                if (c != null) a.logged = true;
+              }
               if (c != null) { a.counted = (a.counted || 0) + c.reps; for (const v of c.speeds) if (v > 0) a.speeds.push(v); }
               if (s.items.length === 1 && setRpe[idx] != null) a.efforts.push(setRpe[idx]);
               if (f >= 0.999) a.best = Math.max(a.best, roundToInt(perUnit / sideMult));
+              if (c != null && f > 0) a.best = Math.max(a.best, Math.trunc(c.reps / sideMult)); // logged or counted reps of this set
             }
           }
           idx++;
@@ -422,14 +456,16 @@
       for (const [id, a] of acc) {
         const pres = roundToInt(a.pres), done = roundToInt(a.done);
         const completion = a.pres <= 0 ? (a.done > 0 || pres === 0 ? 1 : 0) : coerce(f32(a.done / a.pres), 0, 1);
+        const same = a.setKgs.length === a.setReps.length;
+        const kgUsed = same ? (Insights.workingKg(a.setKgs, a.setReps, a.setPlanned, a.setEff) != null ? Insights.workingKg(a.setKgs, a.setReps, a.setPlanned, a.setEff) : a.kg) : a.kg;
         results.push({
-          exId: id, kg: a.kg, prescribedReps: pres, doneReps: done, rpe: rpe[id] != null ? rpe[id] : Effort.combine(a.efforts), completion,
+          exId: id, kg: kgUsed, prescribedReps: pres, doneReps: done, rpe: rpe[id] != null ? rpe[id] : Effort.combine(a.efforts), completion,
           skipped: a.done <= 0 && a.pres > 0, tooHard: has(tooHard, id), bestSet: a.best, setEfforts: a.efforts.slice(), countedReps: a.counted,
-          peakSpeed: a.speeds.length ? avg(a.speeds) : null,
+          peakSpeed: a.speeds.length ? avg(a.speeds) : null, setKgs: a.setKgs.slice(), setReps: same ? a.setReps.slice() : [], repsLogged: a.logged,
         });
       }
       let volume = 0;
-      for (const a of acc.values()) volume += (a.kg == null ? 0 : a.kg) * a.done * a.bells;
+      for (const a of acc.values()) volume += a.vol;
       return { results, volumeKg: volume, calories: roundToInt(kcal), activeCalories: roundToInt(Math.max(0, kcal - resting)) };
     },
     prs(state, results, units) {
@@ -1717,6 +1753,178 @@
     },
   };
 
+  // ------------------------------------------------------------------ Area finishers (mirrors AreaFinishers.kt)
+  const AreaFinishers = {
+    SHORT_SECONDS: 300, LONG_SECONDS: 420, PRESET_PREFIX: 'finisher:',
+    AREAS: ['CORE', 'ARMS', 'GLUTES', 'SHOULDERS', 'BACK_GRIP'],
+    seconds: (long) => (long ? 420 : 300),
+    muscles: (a) => ({ CORE: ['CORE', 'OBLIQUES'], ARMS: ['BICEPS', 'TRICEPS'], GLUTES: ['GLUTES'], SHOULDERS: ['SHOULDERS'], BACK_GRIP: ['UPPER_BACK', 'LATS', 'FOREARMS'] }[a]),
+    patterns: (a) => ({ CORE: ['CORE', 'ROTATION'], ARMS: ['PULL', 'PUSH'], GLUTES: ['HINGE', 'LUNGE', 'SQUAT'], SHOULDERS: ['PUSH', 'PULL', 'ROTATION'], BACK_GRIP: ['PULL', 'HINGE', 'CARRY'] }[a]),
+    soreWith: (a) => ({ CORE: ['LOWER_BACK'], ARMS: ['WRISTS'], GLUTES: ['KNEES', 'LOWER_BACK'], SHOULDERS: ['SHOULDERS', 'NECK'], BACK_GRIP: ['LOWER_BACK', 'WRISTS'] }[a]),
+    met: (a) => ({ CORE: 3.8, ARMS: 3.5, GLUTES: 4.5, SHOULDERS: 3.8, BACK_GRIP: 4.0 }[a]),
+    kcal(a, bw, seconds) { return Math.round(AreaFinishers.met(a) * bw * seconds / 3600); },
+    expectedKcal(a, bw, long) { return AreaFinishers.kcal(a, bw, AreaFinishers.seconds(long)); },
+    name: (a) => ({ CORE: 'Core & abs', ARMS: 'Arms', GLUTES: 'Glutes', SHOULDERS: 'Shoulders', BACK_GRIP: 'Back & grip' }[a]),
+    title: (a) => 'Finisher: ' + AreaFinishers.name(a),
+    isFinisher: (plan) => !!(plan && plan.presetId && plan.presetId.indexOf('finisher:') === 0),
+    areaOf: (plan) => { if (!AreaFinishers.isFinisher(plan)) return null; const n = plan.presetId.slice(9); return AreaFinishers.AREAS.includes(n) ? n : null; },
+    load(a, results) {
+      const m = AreaFinishers.muscles(a);
+      return results.filter((r) => !r.skipped).reduce((t, r) => {
+        const ex = find(r.exId); if (!ex) return t;
+        const sets = Math.max(1, (r.setKgs || []).length);
+        return t + (ex.primary.some((x) => m.includes(x)) ? 2 : ex.secondary.some((x) => m.includes(x)) ? 1 : 0) * sets;
+      }, 0);
+    },
+    ordered(results, sore) {
+      const A = AreaFinishers, idx = (a) => A.AREAS.indexOf(a);
+      return A.AREAS.slice().sort((x, y) => {
+        const sx = A.soreWith(x).some((l) => sore.includes(l)) ? 1 : 0, sy = A.soreWith(y).some((l) => sore.includes(l)) ? 1 : 0;
+        if (sx !== sy) return sx - sy;
+        const lx = A.load(x, results), ly = A.load(y, results);
+        return lx !== ly ? lx - ly : idx(x) - idx(y);
+      });
+    },
+    suggested(results, sore) { return AreaFinishers.ordered(results, sore).filter((a) => !AreaFinishers.soreWith(a).some((l) => sore.includes(l))).slice(0, 2); },
+    javaHash(str) { let h = 0; for (let i = 0; i < str.length; i++) h = (Math.imul(h, 31) + str.charCodeAt(i)) | 0; return h; },
+    moves(state, a, long, exclude, seed) {
+      const m = AreaFinishers.muscles(a), pats = AreaFinishers.patterns(a), n = long ? 3 : 2;
+      const cands = LIB.filter((ex) => !exclude.includes(ex.id) && !(ex.roles.length && ex.roles.every((r) => r === 'WARMUP' || r === 'COOLDOWN')) &&
+        ex.pattern !== 'MOBILITY' && !ex.ballistic && ex.skill == null && ex.id.indexOf('tgu_') !== 0 && ex.difficulty <= 3 &&
+        m.includes(ex.primary[0]) && pats.includes(ex.pattern) && Gen.eligible(ex, state));
+      if (!cands.length) return [];
+      const fam = (ex) => (state.progress[ex.id] && state.progress[ex.id].history && state.progress[ex.id].history.length ? 0 : 1);
+      const rot = (ex) => ((AreaFinishers.javaHash(ex.id) ^ (Number(seed) & 0xffff)) & 0xffff);
+      const ranked = cands.slice().sort((x, y) => fam(x) - fam(y) || rot(x) - rot(y));
+      const out = [];
+      for (const ex of ranked) { if (out.length >= n) break; if (!out.some((o) => o.pattern === ex.pattern && o.primary[0] === ex.primary[0])) out.push(ex); }
+      for (const ex of ranked) { if (out.length >= n) break; if (!out.includes(ex)) out.push(ex); }
+      return out;
+    },
+    block(exs, seconds, state, reasons) {
+      // reps and bells as a strength block would set them, laid out densely: the moves in turn, 15 s between sets
+      const ref = Gen.buildBlock('STRENGTH', exs, 600, 20, state, 'STRENGTH', 'NORMAL', false, 0, reasons);
+      const work = exs.map((ex) => ref.segments.find((sg) => sg.kind === 'WORK' && sg.items.length === 1 && sg.items[0].exId === ex.id)).filter(Boolean);
+      if (!work.length) return ref;
+      const setup = { kind: 'TRANSITION', seconds: 20, items: work.map((w) => Object.assign({}, w.items[0], { reps: null })), label: 'Set up', cue: 'A bit more work today. Get your bells ready.' };
+      const rest = 15;
+      const roundSecs = work.reduce((t, w) => t + w.seconds + rest, 0);
+      const rounds = Math.min(6, Math.max(1, Math.round((seconds - setup.seconds) / roundSecs)));
+      const segs = [setup];
+      for (let r = 1; r <= rounds; r++) work.forEach((w, i) => {
+        segs.push(Object.assign({}, w, { label: String.fromCharCode(65 + i) + ' - Round ' + r + ' of ' + rounds }));
+        const next = work[(i + 1) % work.length].items[0].exId;
+        segs.push({ kind: 'REST', seconds: rest, items: [], label: 'Rest', cue: 'Next: ' + ((find(next) || {}).name || '') });
+      });
+      if (segs[segs.length - 1].kind === 'REST') segs.pop();
+      return Object.assign({}, ref, { segments: segs });
+    },
+    plan(state, a, long, exclude, today, seed) {
+      const exs = AreaFinishers.moves(state, a, long, exclude, seed);
+      if (!exs.length) return null;
+      const reasons = new Map();
+      const b = AreaFinishers.block(exs, AreaFinishers.seconds(long), state, reasons);
+      return {
+        id: 'fin-' + today + '-' + seed, epochDay: today, minutes: Math.round(AreaFinishers.seconds(long) / 60), title: AreaFinishers.title(a), subtitle: 'A bit more work today',
+        goal: 'STRENGTH', focus: 'FULL', intensity: 'NORMAL', deload: false,
+        blocks: [Object.assign({}, b, { title: AreaFinishers.title(a), description: 'A bit more work today. Clean reps, and log what you really did.' })],
+        reasons: Object.fromEntries(reasons), seed: String(seed), programId: null, presetId: 'finisher:' + a,
+      };
+    },
+  };
+
+  // ------------------------------------------------------------------ Session builder (mirrors Customs.kt)
+  const Customs = {
+    formats: ['STRENGTH', 'EMOM', 'AMRAP', 'INTERVALS', 'LADDER', 'COMPLEX', 'TABATA', 'CHIPPER'],
+    MAX_MAIN: 10,
+    minMoves: (f) => (f === 'CHIPPER' ? 4 : f === 'COMPLEX' ? 3 : (f === 'STRENGTH' || f === 'LADDER' || f === 'TABATA') ? 2 : 3),
+    ok(ex, state) {
+      return Safety.allowed(ex, state.profile, Gen.learnedAll(state)) && Safety.equipmentOk(ex, state.equipment) &&
+        (ex.loadClass === 'BODYWEIGHT' || ex.implement === 'NONE' || WE.recommend(ex, state).feasible);
+    },
+    mainChoices(state) {
+      return LIB.filter((e) => (e.roles.includes('MAIN') || e.roles.includes('FINISHER')) && Customs.ok(e, state) && e.difficulty <= Safety.capFor(e, state.profile, state.sessions.length))
+        .sort((a, b) => PATTERN_ORD.indexOf(a.pattern) - PATTERN_ORD.indexOf(b.pattern) || a.difficulty - b.difficulty || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+    },
+    warmChoices(state) { return LIB.filter((e) => e.roles.includes('WARMUP') && Customs.ok(e, state)).sort((a, b) => (a.name < b.name ? -1 : 1)); },
+    coolChoices(state) { return LIB.filter((e) => e.roles.includes('COOLDOWN') && Customs.ok(e, state)).sort((a, b) => (a.name < b.name ? -1 : 1)); },
+    autoWarm(state, main) {
+      const pats = main.map(find).filter(Boolean);
+      const wanted = [];
+      if (pats.some((e) => e.pattern === 'HINGE' || e.ballistic)) wanted.push('hinge_drill', 'glute_bridge', 'hike_pass');
+      if (pats.some((e) => e.pattern === 'SQUAT' || e.pattern === 'LUNGE')) wanted.push('prying_goblet_squat', 'ankle_rocks', 'bodyweight_squat');
+      if (pats.some((e) => e.overhead || e.pattern === 'PUSH' || e.pattern === 'PULL')) wanted.push('arm_circles', 'halo', 'thread_the_needle');
+      wanted.push('worlds_greatest_stretch', 'march', 'cat_cow', 'hip_circles', 'inchworm');
+      const ids = new Set(Customs.warmChoices(state).map((e) => e.id));
+      const picked = [];
+      for (let i = 0; i < wanted.length; i += 3) { const g = wanted.slice(i, i + 3).find((x) => ids.has(x) && !main.includes(x)); if (g && !picked.includes(g)) picked.push(g); }
+      for (const x of wanted) if (picked.length < 4 && ids.has(x) && !main.includes(x) && !picked.includes(x)) picked.push(x);
+      return picked.slice(0, 4);
+    },
+    autoCool(state, main) {
+      const exs = main.map(find).filter(Boolean);
+      const lower = exs.filter((e) => ['HINGE', 'SQUAT', 'LUNGE'].includes(e.pattern) || e.ballistic).length;
+      const upper = exs.filter((e) => ['PUSH', 'PULL'].includes(e.pattern) || e.overhead).length;
+      const pref = lower >= upper ? ['hip_flexor_stretch', 'hamstring_stretch', 'childs_pose', 'crocodile_breathing'] : ['thread_the_needle', 'childs_pose', 'cobra', 'crocodile_breathing'];
+      const ids = new Set(Customs.coolChoices(state).map((e) => e.id));
+      const out = pref.filter((x) => ids.has(x)).slice(0, 2);
+      return out.length ? out : Customs.coolChoices(state).slice(0, 2).map((e) => e.id);
+    },
+    build(state, c, today) { try { return Gen.generate(state, { minutes: c.minutes, custom: c, seed: 1 }, today); } catch (e) { return null; } },
+    missingFromPlan(state, c, today) {
+      const plan = Customs.build(state, c, today); if (!plan) return [];
+      const inPlan = new Set(plan.blocks.filter((b) => b.format !== 'WARMUP' && b.format !== 'COOLDOWN').flatMap((b) => blockExIds(b)));
+      const avail = new Set(Customs.mainChoices(state).map((e) => e.id));
+      return c.main.filter((id) => avail.has(id) && find(id) && Gen.formatOk(c.format, find(id)) && !inPlan.has(id));
+    },
+    warnings(state, c, today) {
+      const out = []; const exs = c.main.map(find).filter(Boolean);
+      if (exs.length < Customs.minMoves(c.format)) out.push({ kind: 'TOO_FEW', ids: [], n: Customs.minMoves(c.format) });
+      if (exs.length > Customs.MAX_MAIN) out.push({ kind: 'TOO_MANY', ids: [], n: Customs.MAX_MAIN });
+      const avail = new Set(Customs.mainChoices(state).map((e) => e.id));
+      const na = exs.filter((e) => !avail.has(e.id)); if (na.length) out.push({ kind: 'NOT_AVAILABLE', ids: na.map((e) => e.id) });
+      const wf = exs.filter((e) => !Gen.formatOk(c.format, e)); if (wf.length) out.push({ kind: 'WRONG_FORMAT', ids: wf.map((e) => e.id) });
+      const runs = (test) => { let run = 1; for (let i = 1; i < exs.length; i++) { run = test(exs[i - 1], exs[i]) ? run + 1 : 1; if (run >= 3) return exs.slice(i - 2, i + 1).map((e) => e.id); } return null; };
+      const oh = runs((a, b) => a.overhead && b.overhead); if (oh) out.push({ kind: 'OVERHEAD_RUN', ids: oh });
+      const sp = runs((a, b) => a.pattern === b.pattern); if (sp && !oh) out.push({ kind: 'SAME_PATTERN_RUN', ids: sp });
+      const push = exs.filter((e) => e.pattern === 'PUSH').length, pull = exs.filter((e) => e.pattern === 'PULL').length;
+      if (push >= 2 && pull === 0) out.push({ kind: 'PUSH_NO_PULL', ids: [] });
+      if (exs.length >= 4 && !exs.some((e) => ['HINGE', 'SQUAT', 'LUNGE'].includes(e.pattern) || e.ballistic)) out.push({ kind: 'NO_LEGS', ids: [] });
+      if (exs.length >= Customs.minMoves(c.format) && exs.length <= Customs.MAX_MAIN) {
+        const missing = Customs.missingFromPlan(state, c, today);
+        if (missing.length) out.push({ kind: 'WONT_FIT', ids: missing });
+        else if (c.format === 'STRENGTH') {
+          const plan = Customs.build(state, c, today);
+          const cnt = {};
+          if (plan) for (const b of plan.blocks) if (b.format === 'STRENGTH') for (const sg of b.segments) if (sg.kind === 'WORK') for (const it of sg.items) cnt[it.exId] = (cnt[it.exId] || 0) + 1;
+          const thin = Object.keys(cnt).filter((k) => cnt[k] < 2);
+          if (thin.length) out.push({ kind: 'THIN_SETS', ids: thin });
+        }
+      }
+      return out;
+    },
+    changes(state, plan) {
+      const id = plan.customId; if (!id) return [];
+      const last = state.sessions.slice().reverse().find((x) => x.customId === id); if (!last) return [];
+      const now = {};
+      for (const b of plan.blocks) if (b.format !== 'WARMUP' && b.format !== 'COOLDOWN') for (const sg of b.segments) for (const it of sg.items) if (!(it.exId in now)) now[it.exId] = [it.kg, it.reps || 0];
+      return last.results.filter((r) => r.exId in now && (now[r.exId][0] !== r.kg || now[r.exId][1] !== r.prescribedReps)).map((r) => ({ exId: r.exId, oldKg: r.kg, newKg: now[r.exId][0], oldReps: r.prescribedReps, newReps: now[r.exId][1] }));
+    },
+    readyForHarder(state, c) {
+      const choices = Customs.mainChoices(state);
+      return c.main.map((id) => {
+        const ex = find(id); if (!ex || ex.loadClass === 'BODYWEIGHT' || ex.implement === 'NONE') return null;
+        const prog = state.progress[id]; if (!prog) return null;
+        const loads = Equip.loads(state.equipment, needsBells(ex)); if (!loads.length) return null;
+        const heaviest = Math.max(...loads); const kg = WE.recommend(ex, state).kg; if (kg == null) return null;
+        if (kg < heaviest || prog.repLevel < 2) return null;
+        const harder = choices.filter((e) => e.pattern === ex.pattern && e.difficulty > ex.difficulty && !c.main.includes(e.id) && Gen.formatOk(c.format, e)).sort((a, b) => a.difficulty - b.difficulty)[0];
+        return harder ? [id, harder.id] : null;
+      }).filter(Boolean);
+    },
+    longerFits(state, c, today) { return c.minutes < 25 && !Customs.warnings(state, Object.assign({}, c, { minutes: 25 }), today).some((w) => w.kind === 'WONT_FIT' || w.kind === 'THIN_SETS'); },
+  };
+
   // ------------------------------------------------------------------ Soreness, pain
   const Soreness = {
     areas: ['LOWER_BACK', 'KNEES', 'SHOULDERS', 'WRISTS', 'NECK'],
@@ -1870,7 +2078,7 @@
   };
 
   const KW = {
-    init, find, get, needsBells, SessionLength, isDouble, XorWow, rnd, UnitFmt, Profile, Equip, Safety, WE, Ladder, SkillTracks, Planner, Coach, BellTests, AppState, Soreness, Pain, Backup, Guide, Effort, Insights, Programs, Gen, Recipes, Finishers, Keep,
+    init, find, get, needsBells, SessionLength, isDouble, XorWow, rnd, UnitFmt, Profile, Equip, Safety, WE, Ladder, SkillTracks, Planner, Coach, BellTests, AppState, Soreness, Pain, Backup, Guide, Effort, Insights, Programs, Gen, Recipes, Finishers, Keep, AreaFinishers, Customs,
     PATTERNS: PATTERN_ORD, STANDARD_KG, STANDARD_LB, LB_PER_KG, planTotal, segmentsOf, mainIds, allIds, blockSeconds, blockExIds, f32,
     get LIB() { return LIB; }, get D() { return D; },
   };

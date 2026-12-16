@@ -367,7 +367,8 @@
   function refreshPlan() {
     if (S.active || !S.plan) return;
     const p = S.plan;
-    generate({ minutes: p.minutes, focus: p.focus, intensity: p.intensity, presetId: p.presetId });
+    const c = p.customId ? (S.customs || []).find((x) => x.id === p.customId) : null;
+    generate(c ? { minutes: c.minutes, custom: c } : { minutes: p.minutes, focus: p.focus, intensity: p.intensity, presetId: p.presetId });
   }
   const planOpt = { minutes: null, focus: 'AUTO', intensity: null };
 
@@ -450,25 +451,31 @@
       Player.spoken = new Set();
       const segs = KW.segmentsOf(plan);
       Player.u = { plan, index: 0, remainingMs: segs[0].seconds * 1000, running: false, finished: false, elapsedMs: 0, startedAt: Date.now(),
-        segDone: segs.map(() => 0), rpe: {}, kgOverride: {}, tooHard: [], circuitRounds: {}, extraMs: 0, setRpe: {} };
+        segDone: segs.map(() => 0), rpe: {}, kgOverride: {}, tooHard: [], circuitRounds: {}, extraMs: 0, setRpe: {}, counted: {} };
       Player.begin(0, true);
       Player.resume();
     },
     restore(a) {
       Player.spoken = new Set();
-      Player.u = Object.assign({ rpe: {}, kgOverride: {}, tooHard: [], circuitRounds: {}, setRpe: {}, extraMs: 0 }, {
+      Player.u = Object.assign({ rpe: {}, kgOverride: {}, tooHard: [], circuitRounds: {}, setRpe: {}, counted: {}, extraMs: 0 }, {
         plan: a.plan, index: a.segIndex, remainingMs: a.segRemainingMs, running: false, finished: false, elapsedMs: a.elapsedMs, startedAt: a.startedAt,
         segDone: a.segDone && a.segDone.length ? a.segDone : KW.segmentsOf(a.plan).map(() => 0), rpe: a.rpe || {}, kgOverride: a.kgOverride || {},
-        tooHard: a.tooHard || [], circuitRounds: a.circuitRounds || {}, setRpe: a.setRpe || {},
+        tooHard: a.tooHard || [], circuitRounds: a.circuitRounds || {}, setRpe: a.setRpe || {}, counted: a.counted || {},
       });
       Player.segEndAt = Player.now() + a.segRemainingMs;
     },
     snapshot() {
       const u = Player.u; if (!u || u.finished) return null;
       return { plan: u.plan, segIndex: u.index, segRemainingMs: Math.round(u.remainingMs), elapsedMs: Math.round(u.elapsedMs), startedAt: u.startedAt, segDone: u.segDone,
-        rpe: u.rpe, kgOverride: u.kgOverride, swaps: {}, tooHard: u.tooHard, circuitRounds: u.circuitRounds, setRpe: u.setRpe, counted: {} };
+        rpe: u.rpe, kgOverride: u.kgOverride, swaps: {}, tooHard: u.tooHard, circuitRounds: u.circuitRounds, setRpe: u.setRpe, counted: u.counted || {} };
     },
     persist() { S.active = Player.snapshot(); Store.save('live', 400); },
+    /** The session as it stands, finished or not (the summary needs the finished one). */
+    snapshotAny() {
+      const u = Player.u;
+      return { plan: u.plan, segIndex: u.index, segRemainingMs: Math.round(u.remainingMs), elapsedMs: Math.round(u.elapsedMs), startedAt: u.startedAt, segDone: u.segDone,
+        rpe: u.rpe, kgOverride: u.kgOverride, swaps: {}, tooHard: u.tooHard, circuitRounds: u.circuitRounds, setRpe: u.setRpe, counted: u.counted || {} };
+    },
     begin(i, fresh, carry) {
       const u = Player.u, segs = Player.segs(), seg = segs[i];
       Player.halfway = false; Player.lastCount = 99; Player.lastRhythm = -1;
@@ -632,7 +639,20 @@
     },
     toSummary() {
       const u = Player.u;
-      const sum = KW.Insights.summarize(u.plan, u.segDone, u.rpe, u.kgOverride, u.tooHard, u.circuitRounds, S.profile.weightKg, u.setRpe, {});
+      if (KW.AreaFinishers.isFinisher(u.plan) && S.pending) {
+        // the finisher is over (or was ended early): fold it into the session waiting on the summary
+        const data = S.pending;
+        data.finisher = finisherFrom(Player.snapshotAny(), !!data.finLong);
+        for (const r of data.finisher.sum.results) {
+          const comp = r.skipped ? 0 : r.completion >= KW.f32(0.95) ? 1 : r.completion >= KW.f32(0.7) ? 0.85 : 0.5;
+          data.fb[r.exId] = { rpe: r.rpe != null ? r.rpe : r.tooHard ? 9 : 7, completion: comp, start: comp };
+        }
+        ui.summary = data; ui.player = null;
+        S.active = null; Store.save('live', 0);
+        render(); window.scrollTo(0, 0);
+        return;
+      }
+      const sum = KW.Insights.summarize(u.plan, u.segDone, u.rpe, u.kgOverride, u.tooHard, u.circuitRounds, S.profile.weightKg, u.setRpe, u.counted || {});
       const prs = KW.Insights.prs(S, sum.results, units());
       const fb = {};
       for (const r of sum.results) {
@@ -649,16 +669,29 @@
       render(); window.scrollTo(0, 0);
     },
     endEarly() { Player.finishNow(); Actions.toSummary(); },
+    startFinisher(area, long) {
+      const data = ui.summary; if (!data || data.finisher || !S.pending) return false;
+      const t = today();
+      const plan = KW.AreaFinishers.plan(KW.AppState.forDay(S, t), area, long, KW.allIds(data.plan), t, Date.now());
+      if (!plan) return false;
+      data.finLong = long; Store.writeLocal();
+      Cues.unlock();
+      Player.start(plan); ui.player = true; Player.persist(); render();
+      return true;
+    },
     saveSession() {
       const data = ui.summary; if (!data) return;
       const st = S; const t = today();
-      const results = data.sum.results.map((r) => {
+      const fin = data.finisher || null;
+      const results = data.sum.results.concat(fin ? fin.sum.results : []).map((r) => {
         const f = data.fb[r.exId]; if (!f) return r;
         // the reps done stay as counted unless the answer was changed on this screen
         const changed = f.start != null && Math.abs(f.completion - f.start) > 0.001;
         if (!changed && f.start != null) return Object.assign({}, r, { rpe: f.rpe });
-        return Object.assign({}, r, { rpe: f.rpe, completion: KW.f32(f.completion), skipped: f.completion <= 0, doneReps: Math.trunc(r.prescribedReps * f.completion) });
+        if (r.repsLogged) return Object.assign({}, r, { rpe: f.rpe });
+        return Object.assign({}, r, { rpe: f.rpe, completion: KW.f32(f.completion), skipped: f.completion <= 0, doneReps: Math.trunc(r.prescribedReps * f.completion), setReps: [] });
       });
+      const mainIds = data.sum.results.map((r) => r.exId);
       const progress = Object.assign({}, st.progress);
       for (const r of results) {
         const ex = KW.find(r.exId); if (!ex) continue;
@@ -666,18 +699,21 @@
         np.history = np.history.slice(-24);
         progress[r.exId] = np;
       }
-      const volume = results.reduce((a, r) => a + (r.kg || 0) * r.doneReps * (KW.isDouble(KW.get(r.exId)) ? 2 : 1), 0);
+      const volume = results.reduce((a, r) => a + KW.Insights.volumeOf(r), 0);
+      const finKcal = fin ? fin.kcal : 0;
       const log = {
-        id: 's-' + Date.now(), startedAt: data.startedAt, epochDay: t, title: data.plan.title, plannedSeconds: KW.planTotal(data.plan), elapsedSeconds: data.elapsedSec,
-        completed: data.completed || results.every((r) => r.completion >= KW.f32(0.75)), calories: summaryEnergy(data).kcal, volumeKg: volume, results, sessionRpe: data.sessionRpe,
-        avgHr: null, maxHr: null, formats: data.plan.blocks.map((b) => b.format), deload: data.plan.deload, prs: data.prs, programId: data.plan.programId, focus: data.plan.focus,
+        id: 's-' + Date.now(), startedAt: data.startedAt, epochDay: t, title: data.plan.title,
+        plannedSeconds: KW.planTotal(data.plan) + (fin ? KW.planTotal(fin.plan) : 0), elapsedSeconds: data.elapsedSec + (fin ? fin.elapsedSec : 0),
+        completed: data.completed || results.filter((r) => mainIds.includes(r.exId)).every((r) => r.completion >= KW.f32(0.75)), calories: summaryEnergy(data).kcal + finKcal, volumeKg: volume, results, sessionRpe: data.sessionRpe,
+        avgHr: null, maxHr: null, formats: data.plan.blocks.map((b) => b.format), deload: data.plan.deload, prs: data.prs.concat(fin ? KW.Insights.prs(S, fin.sum.results, units()) : []), programId: data.plan.programId, focus: data.plan.focus,
         programDay: data.plan.programDay, customId: data.plan.customId,
+        finisher: fin ? { area: fin.area, long: fin.long, plannedSeconds: KW.planTotal(fin.plan), elapsedSeconds: fin.elapsedSec, calories: fin.kcal, exerciseIds: fin.sum.results.map((r) => r.exId) } : null,
       };
       S.progress = progress;
       S.sessions = S.sessions.concat([log]);
       S.active = null; S.plan = null; S.pending = null;
       if (S.enrollment && S.enrollment.programId === data.plan.programId) S.enrollment = Object.assign({}, S.enrollment, { sessionsDone: S.enrollment.sessionsDone + 1 });
-      S.seen = Array.from(new Set(S.seen.concat(KW.allIds(data.plan))));
+      S.seen = Array.from(new Set(S.seen.concat(KW.allIds(data.plan)).concat(fin ? KW.allIds(fin.plan) : [])));
       if (KW.Insights.fatigued(S)) S.deloadUntilDay = t + 6;
       const passed = KW.SkillTracks.newlyPassed(S);
       const failedTests = KW.SkillTracks.failedTestOuts(S, log);
@@ -700,7 +736,19 @@
       toast(msg);
     },
     discardSession() { ui.summary = null; S.pending = null; S.active = null; Store.save('live', 0); ui.tab = 'today'; render(); },
-    reviewPending() { if (!S.pending) return; ui.summary = S.pending; render(); window.scrollTo(0, 0); },
+    reviewPending() {
+      if (!S.pending) return;
+      // a finisher that was running when the page closed is kept as partly done
+      if (S.active && KW.AreaFinishers.isFinisher(S.active.plan) && !S.pending.finisher) {
+        S.pending.finisher = finisherFrom(S.active, !!S.pending.finLong);
+        for (const r of S.pending.finisher.sum.results) {
+          const comp = r.skipped ? 0 : r.completion >= KW.f32(0.95) ? 1 : r.completion >= KW.f32(0.7) ? 0.85 : 0.5;
+          S.pending.fb[r.exId] = { rpe: r.rpe != null ? r.rpe : r.tooHard ? 9 : 7, completion: comp, start: comp };
+        }
+        S.active = null; Store.save('live', 0);
+      }
+      ui.summary = S.pending; render(); window.scrollTo(0, 0);
+    },
     practiseTrack(id) {
       const t = KW.SkillTracks.byId(id); if (!t) return;
       if (!S.practiceTracks.includes(id)) S.practiceTracks = S.practiceTracks.concat([id]);
@@ -816,6 +864,27 @@
     },
   };
   /** Weight control in the player: − and + step through the bells you own for this exercise; the change holds from this set on. */
+  /** Log of the set just finished: the reps really done and the bell really used (both start from the plan). */
+  function setLog(idx, item) {
+    const u = Player.u, ex = KW.get(item.exId);
+    if (item.reps == null) return '';
+    const planned = item.reps * (item.perSide ? 2 : 1);
+    const reps = u.counted && u.counted[idx] ? u.counted[idx].reps : planned;
+    const kg = Player.kgOf(item);
+    let h = '<div class="row" style="margin-top:6px;gap:12px;justify-content:center;flex-wrap:wrap">' +
+      '<div class="stack-s" style="align-items:center"><span class="small muted" style="font-weight:700">Reps done</span><div class="stepper" role="group" aria-label="Reps done">' +
+      '<button data-act="p-reps" data-i="' + idx + '" data-p="' + planned + '" data-v="-1" aria-label="One rep fewer">−</button><span class="kg num" style="min-width:56px">' + reps + '</span>' +
+      '<button data-act="p-reps" data-i="' + idx + '" data-p="' + planned + '" data-v="1" aria-label="One rep more">+</button></div><span class="tiny faint">of ' + planned + ' planned</span></div>';
+    if (kg != null) {
+      const loads = KW.Equip.loads(S.equipment, KW.needsBells(ex));
+      const dn = KW.WE.stepDown(kg, loads), up = KW.WE.stepUp(kg, loads);
+      const b = (to, sign, label) => '<button data-act="p-setkg" data-i="' + idx + '" data-ex="' + item.exId + '" data-v="' + (to == null ? '' : to) + '" aria-label="' + label + '"' + (to == null ? ' disabled' : '') + '>' + sign + '</button>';
+      h += '<div class="stack-s" style="align-items:center"><span class="small muted" style="font-weight:700">Bell used</span><div class="stepper kg-step" role="group" aria-label="Bell used">' +
+        b(dn, '−', 'Lighter bell') + '<span class="kg" style="min-width:76px">' + W(kg) + '</span>' + b(up, '+', 'Heavier bell') + '</div><span class="tiny faint">this set and the next</span></div>';
+    }
+    return h + '</div>';
+  }
+
   function kgStepper(exId, kg) {
     const ex = KW.get(exId), loads = KW.Equip.loads(S.equipment, KW.needsBells(ex));
     const dn = KW.WE.stepDown(kg, loads), up = KW.WE.stepUp(kg, loads);
@@ -992,10 +1061,11 @@
     if (KW.Planner.blockDone(S, t)) html += blockCard();
     if (S.plan && !S.active) html += readyCard();
     if (S.plan && !S.active) html += soreCard();
+    if (S.plan && !S.pending && !S.active) html += customProgressCard(S.plan);
     if (S.plan && !S.pending) html += planCard(S.plan);
     if (S.onboarded) html += weekStrip();
     if (S.plan && !simple) html += optionsCard();
-    if (!simple) html += readyMade();
+    if (!simple) html += readyMade() + mySessionsCard();
     if (!simple) {
       const wr = KW.Insights.weeklyReview(S, t);
       if (S.sessions.length) html += '<section class="stack-s"><div class="section-title"><h2>Your week</h2></div><p class="muted">' + esc(wr) + '</p></section>';
@@ -1171,6 +1241,136 @@
       recipes.concat(presets).map((r) => '<button class="ready-card" data-act="ready" data-v="' + esc(r.id) + '"><span class="eyebrow">' + (r.level ? lv[r.level] : 'Generated') + '</span><b>' + esc(r.name) + '</b><span class="small muted">' + esc(r.desc) + '</span></button>').join('') + '</div></section>';
   }
 
+  // ------------------------------------------------------------------ My sessions: the builder (as BuilderScreen.kt)
+  const READY_FMT = { COMPLEX: 'COMPLEX', AMRAP: 'AMRAP', TIMED: 'INTERVALS', ROUNDS: 'AMRAP' };
+  function readyList() {
+    const lvl = (ids) => { const d = Math.max(1, ...ids.map((i) => (KW.find(i) || { difficulty: 1 }).difficulty)); return d <= 2 ? 1 : d === 3 ? 2 : 3; };
+    const all = KW.D.recipes.map((r) => ({ id: 'recipe:' + r.id, name: r.name, desc: r.description, level: r.level, format: READY_FMT[r.kind] || 'AMRAP', moves: [...new Set(r.steps.map((x) => x.exId))] }))
+      .concat(KW.D.presets.map((p) => ({ id: 'preset:' + p.id, name: p.name, desc: p.description, level: lvl(p.preferred), format: p.format, moves: p.preferred })));
+    const nov = KW.Guide.isNovice(S);
+    return all.sort((a, b) => (nov ? a.level - b.level : 0) || (a.name < b.name ? -1 : 1));
+  }
+  function readyToCustom(r) {
+    const ok = r.moves.filter((m) => { const e = KW.find(m); return e && (e.roles.includes('MAIN') || e.roles.includes('FINISHER')) && KW.Gen.formatOk(r.format, e); });
+    const moves = (ok.length ? ok : r.moves).slice(0, KW.Customs.MAX_MAIN);
+    return { id: 'c-' + Date.now(), name: r.name, minutes: KW.SessionLength.normalize(S.profile.preferredMinutes), format: r.format, main: moves, warm: [], cool: [] };
+  }
+  function useCustom(c) {
+    generate({ minutes: c.minutes, custom: c });
+    ui.sheet = null; renderSheet(); ui.tab = 'today'; render(); window.scrollTo({ top: 0, behavior: 'smooth' }); toast('Today is now ' + S.plan.title + '.');
+  }
+  function saveCustom(c) {
+    S.customs = (S.customs || []).filter((x) => x.id !== c.id).concat([c]);
+    Store.save('core');
+  }
+  function sheetBuilder(s) {
+    if (s.mode === 'edit') return sheetBuilderEdit(s);
+    const lv = ['', 'Beginner', 'Intermediate', 'Advanced'];
+    let h = sheetTop('My sessions') + '<p class="small muted">Pick the format and the moves. The app sets rest, bells and reps from your experience and progress, and keeps the session safe.</p>' +
+      '<button class="btn primary" data-act="b-new">Build a session</button>';
+    const cs = S.customs || [];
+    if (cs.length) h += '<section class="stack-s"><h3 style="font-size:17px">My sessions</h3>' + cs.map((c) => '<div class="card flat stack-s"><b style="font-size:17px">' + esc(c.name) + '</b><span class="small muted">' + c.minutes + ' min · ' + esc(KW.Gen.formatName(c.format)) + ' · ' + c.main.length + ' moves</span><span class="small">' + esc(c.main.map(exName).join(', ')) + '</span>' +
+      '<div class="row"><button class="btn primary small" data-act="b-use" data-v="' + esc(c.id) + '"' + (S.active ? ' disabled' : '') + '>Use today</button><button class="btn ghost small" data-act="b-edit" data-v="' + esc(c.id) + '">Edit</button></div></div>').join('') + '</section>';
+    h += '<section class="stack-s"><h3 style="font-size:17px">Ready-made sessions</h3><p class="small muted">Tried-and-tested workouts. Use one today as it is, or tap "Make it mine" to copy it into the builder and change anything.</p>' +
+      readyList().map((r) => '<div class="card flat stack-s"><b>' + esc(r.name) + '</b><span class="small muted">' + esc(r.desc) + '</span><div class="row small"><span class="tag">' + lv[r.level] + '</span><span>' + esc(KW.Gen.formatName(r.format)) + '</span></div><span class="small">' + esc(r.moves.map(exName).join(', ')) + '</span>' +
+        '<div class="row"><button class="btn primary small" data-act="ready" data-v="' + esc(r.id) + '"' + (S.active ? ' disabled' : '') + '>Use today</button><button class="btn ghost small" data-act="b-mine" data-v="' + esc(r.id) + '">Make it mine</button></div></div>').join('') + '</section>';
+    return h;
+  }
+  const WARN_TEXT = {
+    TOO_FEW: (w) => 'This format needs at least ' + w.n + ' moves.',
+    TOO_MANY: (w) => 'Keep it to ' + w.n + ' moves or fewer.',
+    WONT_FIT: (w, n) => 'Not enough time for: ' + n + '. Drop a move or make it longer.',
+    THIN_SETS: (w, n) => 'Only one set each for: ' + n + '. Drop a move or make it longer for real strength work.',
+    OVERHEAD_RUN: (w, n) => 'Three overhead moves in a row (' + n + '). Shoulders tire fast: put something else between them.',
+    SAME_PATTERN_RUN: (w, n) => 'Three moves of the same pattern in a row (' + n + '). Alternate patterns so each gets a rest.',
+    PUSH_NO_PULL: () => 'Pushing without pulling. Add a row to keep the shoulders balanced.',
+    NO_LEGS: () => 'No legs or hips in this session. Fine for an upper day, otherwise add a squat, hinge or swing.',
+    WRONG_FORMAT: (w, n) => 'Can\'t be used in this format and will be swapped: ' + n + '.',
+    NOT_AVAILABLE: (w, n) => 'Not right for you today (limitations, skills or bells), so a safe alternative is used: ' + n + '.',
+  };
+  function builderDraft(d) { return { id: d.id, name: (d.name || '').trim() || 'My session', minutes: d.minutes, format: d.format, main: d.main.slice(), warm: d.ownWarm ? d.warm.slice() : [], cool: d.ownCool ? d.cool.slice() : [] }; }
+  function sheetBuilderEdit(s) {
+    const d = s.draft;
+    if (s.picking) return builderPicker(s);
+    const c = builderDraft(d);
+    const warns = c.main.length ? KW.Customs.warnings(S, c, today()) : [];
+    const autoWarm = KW.Customs.autoWarm(S, c.main), autoCool = KW.Customs.autoCool(S, c.main);
+    const canSave = c.main.length >= KW.Customs.minMoves(c.format) && c.main.length <= KW.Customs.MAX_MAIN;
+    const term = GLOSSARY.find((g) => g[0] === c.format.toLowerCase());
+    const row = (id, i, n, list) => { const e = KW.find(id); if (!e) return ''; return '<div class="li"><span style="min-width:24px;font-weight:700">' + (i >= 0 ? (i + 1) + '.' : '') + '</span><span class="grow stack-s" style="gap:1px"><b style="font-weight:650">' + esc(e.name) + '</b><span class="tiny faint">' + esc(PATTERN_NAME[e.pattern] || '') + '</span></span>' +
+      (i >= 0 ? '<button class="icon-btn" data-act="b-up" data-v="' + i + '" aria-label="Move up"' + (i === 0 ? ' disabled' : '') + '>↑</button><button class="icon-btn" data-act="b-down" data-v="' + i + '" aria-label="Move down"' + (i === n - 1 ? ' disabled' : '') + '>↓</button>' : '') +
+      '<button class="icon-btn" data-act="b-remove" data-list="' + list + '" data-v="' + esc(id) + '" aria-label="Remove">' + I.close + '</button></div>'; };
+    let h = sheetTop(d.isNew ? 'Build a session' : 'Edit', 'My sessions');
+    h += '<label class="stack-s small"><span>Name</span><input class="input" id="b-name" maxlength="30" value="' + esc(d.name) + '" placeholder="My session"></label>';
+    h += '<div class="stack-s"><span class="label">Length</span>' + lengthSeg('b-min', d.minutes) + '</div>';
+    h += '<div class="stack-s"><span class="label">Format</span><div class="chips">' + KW.Customs.formats.map((f) => chip('b-fmt', f, KW.Gen.formatName(f), d.format === f)).join('') + '</div>' + (term ? '<span class="small">' + esc(term[2]) + '</span>' : '') + '<span class="tiny faint">Rest is set for you from the format, the load and your experience.</span></div>';
+    h += '<section class="stack-s"><span class="label">Main moves (at least ' + KW.Customs.minMoves(c.format) + ')</span>' + (d.main.length ? '<div class="card" style="padding-block:4px"><div class="list">' + d.main.map((id, i) => row(id, i, d.main.length, 'main')).join('') + '</div></div>' : '') +
+      (d.main.length < KW.Customs.MAX_MAIN ? '<button class="btn outline" data-act="b-pick" data-v="main">Add a move</button>' : '') + '</section>';
+    if (warns.length) h += '<div class="card tint-warm stack-s">' + warns.map((w) => '<span class="small">' + esc(WARN_TEXT[w.kind](w, w.ids.map(exName).join(', '))) + '</span>').join('') + '</div>';
+    if (warns.some((w) => w.kind === 'WONT_FIT' || w.kind === 'THIN_SETS') && c.minutes < 25 && KW.Customs.longerFits(S, c, today())) h += '<button class="btn ghost small" style="align-self:flex-start" data-act="b-min" data-v="25">Make it 25 minutes of work</button>';
+    const part = (key, label, own, list, auto, max) => '<section class="stack-s"><span class="label">' + label + '</span>' + sw('b-own-' + key, own ? 'My own drills' : 'Chosen for your moves', own) +
+      (own ? (list.length ? '<div class="card" style="padding-block:4px"><div class="list">' + list.map((id) => row(id, -1, 0, key)).join('') + '</div></div>' : '') + (list.length < max ? '<button class="btn ghost small" style="align-self:flex-start" data-act="b-pick" data-v="' + key + '">Add a drill</button>' : '')
+        : '<span class="small">' + esc(auto.map(exName).join(', ')) + '</span>') + '</section>';
+    h += part('warm', 'Warm-up', d.ownWarm, d.warm, autoWarm, 6) + part('cool', 'Cool-down', d.ownCool, d.cool, autoCool, 4);
+    h += '<div class="row"><button class="btn outline grow" data-act="b-save"' + (canSave ? '' : ' disabled') + '>Save</button><button class="btn primary grow" data-act="b-save-use"' + (canSave && !S.active ? '' : ' disabled') + '>Save and use today</button></div>';
+    if (!d.isNew) h += '<button class="btn danger small" style="align-self:flex-start" data-act="b-delete">Delete</button>';
+    return h;
+  }
+  function builderPicker(s) {
+    const d = s.draft, which = s.picking;
+    const taken = which === 'warm' ? d.warm : which === 'cool' ? d.cool : d.main;
+    const q = (s.q || '').trim().toLowerCase();
+    let opts = (which === 'warm' ? KW.Customs.warmChoices(S) : which === 'cool' ? KW.Customs.coolChoices(S) : KW.Customs.mainChoices(S)).filter((e) => !taken.includes(e.id));
+    if (q) opts = opts.filter((e) => (e.name + ' ' + e.aliases.join(' ')).toLowerCase().includes(q));
+    let h = sheetTop(which === 'main' ? 'Add a move' : 'Add a drill') + '<input class="search" id="b-q" type="search" placeholder="Search" value="' + esc(s.q || '') + '" autocomplete="off" aria-label="Search">';
+    const rowE = (e) => '<button class="ex-row" data-act="b-add" data-v="' + e.id + '"><canvas class="thumb" data-thumb="' + e.id + '" aria-hidden="true"></canvas><span class="stack-s" style="gap:1px"><span class="ex-name">' + esc(e.name) + '</span><span class="ex-dose">' + esc(e.primary.map((m) => MUSCLE()[m]).slice(0, 2).join(', ')) + '</span></span><span class="tag num">L' + e.difficulty + '</span></button>';
+    if (which === 'main') {
+      const groups = {}; opts.forEach((e) => (groups[e.pattern] = groups[e.pattern] || []).push(e));
+      h += Object.keys(groups).map((k) => '<section class="stack-s"><span class="eyebrow">' + esc((PATTERNS.find((x) => x[0] === k) || [0, k])[1]) + '</span><div class="card"><div class="list">' + groups[k].map(rowE).join('') + '</div></div></section>').join('');
+    } else h += '<div class="card"><div class="list">' + opts.map(rowE).join('') + '</div></div>';
+    if (!opts.length) h += '<div class="empty">Nothing matches.</div>';
+    h += '<button class="btn ghost" data-act="b-pick-close">Back</button>';
+    return h;
+  }
+  function mySessionsCard() {
+    const cs = S.customs || [];
+    return '<section class="card stack-s"><span class="eyebrow">My sessions</span>' + (cs.length ? '' : '<p class="small">Build your own workout: pick the format and the moves, and the app sets rest, weights and reps for you.</p>') +
+      cs.slice(0, 3).map((c) => '<div class="row"><b class="grow">' + esc(c.name) + '</b><button class="btn ghost small" data-act="b-use" data-v="' + esc(c.id) + '"' + (S.active ? ' disabled' : '') + '>Use today</button></div>').join('') +
+      '<div class="row"><button class="btn outline small" data-act="b-new">Build a session</button>' + (cs.length ? '<button class="btn ghost small" data-act="b-list">See all</button>' : '') + '</div></section>';
+  }
+  function customProgressCard(plan) {
+    if (!plan || !plan.customId) return '';
+    const c = (S.customs || []).find((x) => x.id === plan.customId); if (!c) return '';
+    const ch = KW.Customs.changes(S, plan), hard = KW.Customs.readyForHarder(S, c);
+    if (!ch.length && !hard.length) return '';
+    let h = '<section class="card flat stack-s">';
+    if (ch.length) h += '<b>Since last time</b>' + ch.map((x) => '<span class="small">• ' + esc(exName(x.exId)) + ':' + (x.oldKg !== x.newKg && x.oldKg != null && x.newKg != null ? ' ' + W(x.oldKg) + ' → ' + W(x.newKg) : '') + (x.oldReps !== x.newReps && x.newReps > 0 ? ' ' + x.oldReps + ' → ' + x.newReps + ' reps' : '') + '</span>').join('');
+    h += hard.map(([a, b]) => '<span class="small">You\'re on your heaviest bell for ' + esc(exName(a)) + ' and have added reps. Ready for ' + esc(exName(b)) + '?</span><button class="btn ghost small" style="align-self:flex-start" data-act="b-harder" data-v="' + esc(a + '|' + b) + '">Swap in ' + esc(exName(b)) + '</button>').join('');
+    return h + '</section>';
+  }
+  // Every training word the app uses, explained (as GlossaryScreen).
+  const GLOSSARY = [
+    ['strength', 'Strength sets', 'A few hard reps, then a proper rest, repeated. Exercises are often paired: one, short rest, the other, rest again.'],
+    ['emom', 'EMOM', 'Every Minute On the Minute: at the start of each minute do the reps, then rest for whatever is left of that minute.'],
+    ['amrap', 'AMRAP', 'As Many Rounds As Possible: repeat the list of exercises at a steady pace until the time is up.'],
+    ['intervals', 'Intervals', 'Work for a set time, rest for a set time, repeat. For example 40 seconds on, 20 seconds off.'],
+    ['ladder', 'Ladder', 'Reps climb each round, for example 2, 4, 6, 8, 10, then start again.'],
+    ['complex', 'Complex', 'Several moves back to back with the same bell, without putting it down.'],
+    ['tabata', 'Tabata', '20 seconds of hard work, 10 seconds of rest, eight times: four minutes in total.'],
+    ['chipper', 'Chipper', 'One long list of reps done once through. Chip away at it, resting only when you need to.'],
+    ['rpe', 'Effort (RPE)', 'How hard a set felt on a 1 to 10 scale. 7 means you had 2 or 3 good reps left; 10 means nothing left.'],
+    ['deload', 'Deload', 'A lighter week with the same movements so your body can recover and come back stronger.'],
+    ['hinge', 'Hinge', 'Bending at the hips with a flat back, knees soft. Swings and deadlifts are hinges.'],
+    ['squat', 'Squat', 'Bending hips and knees together to sit down between your heels, chest tall.'],
+    ['superset', 'Superset', 'Two exercises done one after the other, so one muscle group rests while the other works.'],
+    ['rack', 'Rack', 'Holding the bell at your chest, resting on the forearm, elbow tucked in. Presses and front squats start here.'],
+    ['working', 'Working bell', 'The bell the app has chosen for an exercise today. It moves up when the sets feel easy.'],
+    ['rest', 'Rest', 'Set by the app from the format, the load and your experience. Beginners rest a little longer.'],
+  ];
+  function sheetGlossary() {
+    return sheetTop('What the words mean') + '<div class="stack">' + GLOSSARY.map(([, t, b]) => '<div class="stack-s"><b style="font-size:17px">' + esc(t) + '</b><span class="muted">' + esc(b) + '</span></div>').join('') + '</div>';
+  }
+
   // ------------------------------------------------------------------ Library
   function viewLibrary() {
     const q = ui.libQuery.trim().toLowerCase();
@@ -1226,6 +1426,7 @@
     const max = Math.max(1, ...weeks.map((w) => w.v));
     h += '<section class="card stack-s"><div class="row" style="justify-content:space-between"><span class="eyebrow">Weight moved per week</span><span class="small muted num">' + W(vol) + ' total</span></div><svg class="chart" viewBox="0 0 320 120" role="img" aria-label="Weekly volume, last 8 weeks">' +
       weeks.map((w, i) => { const hgt = Math.round(w.v / max * 84); const x = 10 + i * 38; return '<rect x="' + x + '" y="' + (96 - hgt) + '" width="26" height="' + Math.max(1, hgt) + '" rx="4" fill="var(--work)" opacity="' + (i === 7 ? 1 : .55) + '"></rect><text x="' + (x + 13) + '" y="113" text-anchor="middle" font-size="10" fill="var(--fg-3)">' + (i === 7 ? 'now' : '-' + (7 - i) + 'w') + '</text>' + (w.n ? '<text x="' + (x + 13) + '" y="' + (92 - hgt) + '" text-anchor="middle" font-size="10" font-weight="700" fill="var(--fg-2)">' + w.n + '</text>' : ''); }).join('') + '<line x1="4" x2="316" y1="96.5" y2="96.5" stroke="var(--line)"/></svg><span class="tiny faint">Numbers above the bars are sessions.</span></section>';
+    h += calendarSection(t) + bestsSection() + strengthSection() + bodySection() + photosSection();
     h += skillsSection() + testsSection();
     // finished blocks
     if (S.blocks && S.blocks.length) h += '<section class="stack"><div class="section-title"><h2>Finished blocks</h2><span class="small muted num">' + S.blocks.length + '</span></div><div class="card"><div class="list">' + S.blocks.slice().reverse().slice(0, 8).map((b) => { const pr = KW.Programs.find(b.programId); const g = Object.entries(b.gains).sort((x, y) => y[1] - x[1])[0]; return '<div class="li" style="align-items:flex-start"><span class="grow stack-s" style="gap:1px"><b style="font-weight:700">' + esc(pr ? pr.name : b.programId) + '</b><span class="small muted">' + dateOf(b.startEpochDay) + ' to ' + dateOf(b.endEpochDay) + ' · ' + b.sessions + ' of ' + b.planned + ' sessions' + (b.avgRpe != null ? ' · effort ' + b.avgRpe : '') + (g ? ' · best ' + (PATTERN_NAME[g[0]] || g[0]) + ' ' + (g[1] > 0 ? '+' : '') + Math.round(g[1]) + '%' : '') + '</span></span></div>'; }).join('') + '</div></div></section>';
@@ -1239,6 +1440,144 @@
     h += '<section class="stack"><div class="section-title"><h2>Badges</h2><span class="small muted num">' + Object.keys(S.badges).length + ' of ' + KW.Insights.badges.length + '</span></div><div class="badge-grid">' +
       KW.Insights.badges.map((b) => '<div class="badge' + (S.badges[b.id] ? ' got' : '') + '"><b>' + esc(b.title) + '</b><span class="small muted">' + esc(b.description) + '</span></div>').join('') + '</div></section></main>';
     return h;
+  }
+
+
+  // ------------------------------------------------------------------ progress: calendar, bests, strength, body, photos (as in the Android app)
+  function calendarSection(t) {
+    const days = new Set(S.sessions.map((x) => x.epochDay));
+    const dow = (d) => (((d + 3) % 7) + 7) % 7; // epoch day 0 was a Thursday; 0 = Monday
+    const start = t - dow(t) - 7 * 11;
+    let cells = '';
+    for (let w = 0; w < 12; w++) for (let d = 0; d < 7; d++) {
+      const day = start + w * 7 + d; const on = days.has(day); const fut = day > t;
+      cells += '<rect x="' + (w * 26 + 2) + '" y="' + (d * 15 + 2) + '" width="22" height="12" rx="3" fill="' + (on ? 'var(--work)' : 'var(--line)') + '" opacity="' + (fut ? 0.25 : on ? 1 : 0.6) + '"><title>' + dateOf(day) + (on ? ' · trained' : '') + '</title></rect>';
+    }
+    return '<section class="card stack-s"><span class="eyebrow">Training days</span><svg viewBox="0 0 314 108" role="img" aria-label="Training days, last 12 weeks">' + cells + '</svg><span class="tiny faint">Last 12 weeks, Monday at the top.</span></section>';
+  }
+  function personalBests() {
+    const out = {};
+    for (const x of S.sessions) for (const r of x.results) {
+      if (r.skipped || r.completion < KW.f32(0.75)) continue;
+      const kg = (r.setKgs && r.setKgs.length ? Math.max(...r.setKgs) : r.kg); if (kg == null) continue;
+      const ex = KW.find(r.exId); if (!ex) continue;
+      const cur = out[r.exId];
+      if (!cur || kg > cur.kg + 0.01 || (Math.abs(kg - cur.kg) < 0.01 && (r.bestSet || 0) > cur.reps)) out[r.exId] = { id: r.exId, name: ex.name, kg, reps: r.bestSet || 0, day: x.epochDay };
+    }
+    return Object.values(out).sort((a, b) => b.day - a.day || b.kg - a.kg);
+  }
+  function bestsSection() {
+    const b = personalBests().slice(0, 8); if (!b.length) return '';
+    return '<section class="stack"><div class="section-title"><h2>Personal bests</h2></div><div class="card"><div class="list">' +
+      b.map((x) => '<button class="li" data-act="ex" data-v="' + x.id + '"><span class="grow"><b style="font-weight:700">' + esc(x.name) + '</b></span><span class="kg">' + W(x.kg) + (x.reps > 0 ? ' × ' + x.reps : '') + '</span><span class="tiny faint" style="min-width:44px;text-align:right">' + dateOf(x.day, { day: 'numeric', month: 'numeric' }) + '</span></button>').join('') + '</div></div></section>';
+  }
+  function strengthSection() {
+    const tracked = Object.values(S.progress).filter((p) => (p.history || []).some((hh) => hh.kg != null) && KW.find(p.exId)).sort((a, b) => b.history.length - a.history.length);
+    if (!tracked.length) return '';
+    if (!ui.strengthEx || !tracked.some((p) => p.exId === ui.strengthEx)) ui.strengthEx = tracked[0].exId;
+    const p = S.progress[ui.strengthEx];
+    const hist = p.history.filter((hh) => hh.kg != null);
+    const kg = hist.map((hh) => KW.UnitFmt.fromKg(hh.kg, units()));
+    const cap = hist.map((hh) => KW.UnitFmt.fromKg(KW.WE.capacity(hh.kg, Math.max(1, Math.trunc(hh.reps / 3)), hh.rpe), units()));
+    const lo = Math.min(...kg, ...cap) * 0.9, hi = Math.max(...kg, ...cap) * 1.05, span = Math.max(1, hi - lo);
+    const X = (i) => 16 + (hist.length === 1 ? 144 : i * 288 / (hist.length - 1)), Y = (v) => 100 - (v - lo) / span * 88;
+    const line = (arr, col, dash) => '<polyline fill="none" stroke="' + col + '" stroke-width="2.5"' + (dash ? ' stroke-dasharray="5 4"' : '') + ' points="' + arr.map((v, i) => X(i).toFixed(1) + ',' + Y(v).toFixed(1)) .join(' ') + '"/>' + arr.map((v, i) => '<circle cx="' + X(i).toFixed(1) + '" cy="' + Y(v).toFixed(1) + '" r="2.6" fill="' + col + '"/>').join('');
+    const first = hist[0].kg, last = hist[hist.length - 1].kg, top = Math.max(...hist.map((hh) => hh.kg));
+    return '<section class="stack"><div class="section-title"><h2>Strength</h2></div><div class="chips">' +
+      tracked.slice(0, 14).map((q) => '<button class="chip" data-act="strength-ex" data-v="' + q.exId + '" aria-pressed="' + (q.exId === ui.strengthEx) + '">' + esc(exName(q.exId)) + '</button>').join('') + '</div>' +
+      '<div class="card stack-s"><b style="font-size:17px">' + esc(exName(ui.strengthEx)) + '</b><div class="row small"><span style="color:var(--work);font-weight:700">● Working weight</span><span style="color:var(--rest);font-weight:700">● Estimated strength</span></div>' +
+      '<svg class="chart" viewBox="0 0 320 110" role="img" aria-label="Working weight and estimated strength over time">' + line(cap, 'var(--rest)', true) + line(kg, 'var(--work)', false) + '<line x1="4" x2="316" y1="104.5" y2="104.5" stroke="var(--line)"/></svg>' +
+      '<b>Started at ' + W(first) + ', now ' + W(last) + ' (' + hist.length + ' sessions)' + (top > last + 0.01 ? ' · heaviest ' + W(top) : '') + '</b>' +
+      (p.lastChange ? '<span class="small muted">' + esc(p.lastChange) + '</span>' : '') + '</div></section>';
+  }
+  const BODY_FIELDS = [['weightKg', 'Weight', 'w'], ['waistCm', 'Waist', 'l'], ['hipsCm', 'Hips', 'l'], ['chestCm', 'Chest', 'l'], ['armCm', 'Arm', 'l'], ['thighCm', 'Thigh', 'l']];
+  const lenUnit = () => (units() === 'LB' ? 'in' : 'cm');
+  const toLen = (cm) => (units() === 'LB' ? cm / 2.54 : cm), fromLen = (v) => (units() === 'LB' ? v * 2.54 : v);
+  function bodySection() {
+    const body = (S.body || []).slice().sort((a, b) => a.epochDay - b.epochDay);
+    const latest = body[body.length - 1] || null;
+    const fmtV = (k, kind, e) => (e && e[k] != null ? (kind === 'w' ? W(e[k]) : toLen(e[k]).toFixed(1) + ' ' + lenUnit()) : '–');
+    const firstWith = (k) => body.find((e) => e[k] != null), lastWith = (k) => body.slice().reverse().find((e) => e[k] != null);
+    let h = '<section class="stack"><div class="section-title"><h2>Log measurements</h2></div><div class="card stack">';
+    if (latest) h += '<div class="list">' + BODY_FIELDS.map(([k, label, kind]) => { const f = firstWith(k), l = lastWith(k); if (!l) return '';
+      const d = f && l && f !== l ? (kind === 'w' ? KW.UnitFmt.fromKg(l[k] - f[k], units()) : toLen(l[k] - f[k])) : null;
+      return '<div class="li"><span class="grow">' + label + '</span><b>' + fmtV(k, kind, l) + '</b>' + (d != null ? '<span class="small muted" style="min-width:110px;text-align:right">' + (d > 0 ? '+' : '') + d.toFixed(1) + ' since ' + dateOf(f.epochDay, { day: 'numeric', month: 'short' }) + '</span>' : '') + '</div>'; }).join('') + '</div>';
+    h += '<div class="grid2">' + BODY_FIELDS.map(([k, label, kind]) => '<label class="stack-s small"><span>' + label + ' (' + (kind === 'w' ? (units() === 'LB' ? 'lb' : 'kg') : lenUnit()) + ')</span><input class="input" type="number" inputmode="decimal" step="0.1" min="0" data-body="' + k + '" placeholder="' + (latest && latest[k] != null ? (kind === 'w' ? KW.UnitFmt.fromKg(latest[k], units()).toFixed(1) : toLen(latest[k]).toFixed(1)) : '') + '"></label>').join('') + '</div>' +
+      '<button class="btn primary" data-act="body-save">Save today\'s measurements</button><span class="tiny faint">Saving a weight also updates the weight in your profile, which calories and starting weights use.</span></div></section>';
+    return h;
+  }
+  function saveBody() {
+    const e = { epochDay: today() };
+    let any = false;
+    for (const [k, , kind] of BODY_FIELDS) {
+      const el = document.querySelector('[data-body="' + k + '"]'); const v = el ? parseFloat(el.value) : NaN;
+      if (!isNaN(v) && v > 0) { e[k] = kind === 'w' ? KW.UnitFmt.toKg(v, units()) : fromLen(v); any = true; }
+    }
+    if (!any) { toast('Enter at least one measurement.'); return; }
+    S.body = (S.body || []).filter((x) => x.epochDay !== e.epochDay).concat([Object.assign({ weightKg: null, waistCm: null, hipsCm: null, chestCm: null, armCm: null, thighCm: null }, e)]).sort((a, b) => a.epochDay - b.epochDay);
+    if (e.weightKg != null) S.profile = Object.assign({}, S.profile, { weightKg: e.weightKg });
+    Store.save('core', 0); render(); toast('Measurements saved.');
+  }
+
+  // Progress photos: kept in this browser only (IndexedDB), never uploaded or put in a backup.
+  const Photos = {
+    list: null, urls: {},
+    open() { return new Promise((res, rej) => { const r = indexedDB.open('kettlewise-photos', 1); r.onupgradeneeded = () => r.result.createObjectStore('photos', { keyPath: 'id' }); r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); }); },
+    async tx(mode, fn) { const db = await Photos.open(); return new Promise((res, rej) => { const t = db.transaction('photos', mode); const st = t.objectStore('photos'); const out = fn(st); t.oncomplete = () => res(out && out.result !== undefined ? out.result : out); t.onerror = () => rej(t.error); }); },
+    async load() {
+      try { const all = await Photos.tx('readonly', (st) => st.getAll()); Photos.list = (all || []).sort((a, b) => b.epochDay - a.epochDay || (a.id < b.id ? 1 : -1)); }
+      catch (e) { Photos.list = []; }
+      for (const p of Photos.list) if (!Photos.urls[p.id]) Photos.urls[p.id] = URL.createObjectURL(p.blob);
+    },
+    async add(file) {
+      // saved at no more than 2048 px on the long side, upright, as JPEG
+      const bmp = await createImageBitmap(file, { imageOrientation: 'from-image' });
+      const k = Math.min(1, 2048 / Math.max(bmp.width, bmp.height));
+      const c = document.createElement('canvas'); c.width = Math.max(1, Math.round(bmp.width * k)); c.height = Math.max(1, Math.round(bmp.height * k));
+      c.getContext('2d').drawImage(bmp, 0, 0, c.width, c.height);
+      const blob = await new Promise((r) => c.toBlob(r, 'image/jpeg', 0.9));
+      await Photos.tx('readwrite', (st) => st.put({ id: 'ph-' + Date.now(), epochDay: today(), blob }));
+      await Photos.load();
+    },
+    async remove(id) { await Photos.tx('readwrite', (st) => st.delete(id)); if (Photos.urls[id]) { URL.revokeObjectURL(Photos.urls[id]); delete Photos.urls[id]; } await Photos.load(); },
+  };
+  function photosSection() {
+    if (Photos.list == null) { Photos.load().then(() => { if (ui.tab === 'progress' && !ui.player && !ui.summary) { const y = window.scrollY; render(); window.scrollTo(0, y); } }); }
+    const list = Photos.list || [];
+    return '<section class="stack"><div class="section-title"><h2>Progress photos</h2></div><p class="small muted">Photos stay in this browser on this device only. They are never uploaded or included in a backup.</p>' +
+      '<label class="btn outline" for="photo-file" style="align-self:flex-start">Add photo</label><input id="photo-file" type="file" accept="image/*" hidden>' +
+      (list.length ? '<div class="photo-row">' + list.map((p, i) => '<button class="photo-thumb" data-act="photo-open" data-v="' + i + '" aria-label="Photo from ' + esc(dateOf(p.epochDay)) + '"><img src="' + Photos.urls[p.id] + '" alt=""><span>' + dateOf(p.epochDay, { day: 'numeric', month: 'short' }) + '</span></button>').join('') + '</div><span class="tiny faint">Tap a photo to see it full size.</span>' : '') + '</section>';
+  }
+  // full-screen viewer: swipe between photos, pinch or double-tap to zoom, compare two side by side
+  function renderPhotoViewer() {
+    let el = document.getElementById('photov');
+    const v = ui.photoView;
+    if (!v) { if (el) el.remove(); return; }
+    const list = Photos.list || []; if (!list.length) { ui.photoView = null; if (el) el.remove(); return; }
+    v.index = Math.max(0, Math.min(list.length - 1, v.index));
+    const cur = list[v.index], other = v.compare ? list.find((p) => p.id === v.compare) : null;
+    if (!el) { el = document.createElement('div'); el.id = 'photov'; document.body.appendChild(el); }
+    const img = (p) => '<div class="pv-frame"><img class="pv-img" src="' + Photos.urls[p.id] + '" alt="Photo from ' + esc(dateOf(p.epochDay)) + '" draggable="false"></div>';
+    el.innerHTML = '<div class="pv" role="dialog" aria-label="Progress photo"><div class="pv-top"><b>' + (other ? esc(dateOf(other.epochDay)) + '  ·  ' : '') + esc(dateOf(cur.epochDay)) + '</b><span class="grow"></span>' +
+      (list.length > 1 ? '<button class="btn ghost small" data-act="pv-compare">' + (other ? 'Single view' : 'Compare') + '</button>' : '') +
+      '<button class="btn ghost small" data-act="pv-delete">Delete</button><button class="btn ghost small" data-act="pv-close">Close</button></div>' +
+      (v.picking ? '<div class="pv-pick"><span class="small">Pick the photo to put beside this one</span><div class="photo-row">' + list.filter((p) => p !== cur).map((p) => '<button class="photo-thumb" data-act="pv-pick" data-v="' + p.id + '"><img src="' + Photos.urls[p.id] + '" alt=""><span>' + dateOf(p.epochDay, { day: 'numeric', month: 'short' }) + '</span></button>').join('') + '</div></div>' : '') +
+      '<div class="pv-stage' + (other ? ' two' : '') + '">' + (other ? img(other) + img(cur) : img(cur)) + '</div>' +
+      (!other && list.length > 1 ? '<div class="pv-count">' + (v.index + 1) + ' / ' + list.length + '</div>' : '') + '</div>';
+    el.querySelectorAll('.pv-frame').forEach((fr) => zoomable(fr, !other));
+  }
+  function zoomable(frame, swipe) {
+    const im = frame.querySelector('img'); let scale = 1, tx = 0, ty = 0; const pts = new Map(); let start = null, lastTap = 0;
+    const apply = () => { im.style.transform = 'translate(' + tx + 'px,' + ty + 'px) scale(' + scale + ')'; };
+    frame.addEventListener('pointerdown', (e) => { frame.setPointerCapture(e.pointerId); pts.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      if (pts.size === 1) { start = { x: e.clientX, y: e.clientY, tx, ty, t: Date.now() }; const now = Date.now(); if (now - lastTap < 300) { scale = scale > 1 ? 1 : 2.5; tx = ty = 0; apply(); } lastTap = now; }
+      if (pts.size === 2) { const [a, b] = [...pts.values()]; start = { d: Math.hypot(a.x - b.x, a.y - b.y), s: scale }; } });
+    frame.addEventListener('pointermove', (e) => { if (!pts.has(e.pointerId)) return; pts.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      if (pts.size === 2 && start && start.d) { const [a, b] = [...pts.values()]; scale = Math.max(1, Math.min(5, start.s * Math.hypot(a.x - b.x, a.y - b.y) / start.d)); if (scale === 1) { tx = ty = 0; } apply(); }
+      else if (pts.size === 1 && start && scale > 1) { tx = start.tx + e.clientX - start.x; ty = start.ty + e.clientY - start.y; apply(); } });
+    const up = (e) => { if (pts.size === 1 && swipe && scale === 1 && start && start.x != null) { const dx = e.clientX - start.x; if (Math.abs(dx) > 60) { ui.photoView.index += dx < 0 ? 1 : -1; renderPhotoViewer(); return; } }
+      pts.delete(e.pointerId); if (pts.size < 2 && start && start.d) start = null; };
+    frame.addEventListener('pointerup', up); frame.addEventListener('pointercancel', (e) => pts.delete(e.pointerId));
   }
 
   // ------------------------------------------------------------------ skill tracks, bell tests
@@ -1301,7 +1640,7 @@
       '<div class="stack-s"><span class="label">Appearance</span>' + seg('set-theme', s.theme, [['SYSTEM', 'System'], ['LIGHT', 'Light'], ['DARK', 'Dark']]) + '</div></section>';
     h += '<section class="stack"><div class="section-title"><h2>Your week</h2></div><div class="stack-s"><span class="label">Today screen</span>' + seg('set-today', s.todayFull == null ? 'AUTO' : s.todayFull ? 'FULL' : 'SIMPLE', [['AUTO', 'Auto'], ['SIMPLE', 'Simple'], ['FULL', 'Full']]) + '<span class="tiny faint">Auto keeps it simple for beginners and your first nine sessions.</span></div>' +
       '<div class="stack-s"><span class="label">Training days</span><div class="chips">' + DOW.map((n, i) => chip('set-day', i + 1, n, KW.Guide.trainingDays(S).includes(i + 1))).join('') + '</div><span class="tiny faint">Pick ' + p.daysPerWeek + ' days to match your plan; otherwise an even spread is used. Rest days and missed days on the week strip follow this.</span></div>' +
-      '<button class="btn outline small" data-act="guide-open" style="align-self:flex-start">Open the first-day guide</button></section>';
+      '<div class="row wrap"><button class="btn outline small" data-act="guide-open">Open the first-day guide</button><button class="btn outline small" data-act="glossary-open">What the words mean</button><button class="btn outline small" data-act="b-list">My sessions</button></div></section>';
     h += '<section class="stack"><div class="section-title"><h2>Skills you\'ve learned</h2></div><p class="small muted">Switch on the lifts you have learned. A lift that is off can still come up, but the first time it does, Kettlewise flags it before you start and offers a swap. Switch one on when you can do 10 clean reps without thinking about it.</p><div class="card" style="padding-block:4px">' +
       SKILLS.map(([k, l, d]) => { const isAuto = auto.includes(k); return '<button class="switch" role="switch" aria-checked="' + learned.includes(k) + '" data-act="skill" data-v="' + k + '"' + (isAuto ? ' disabled' : '') + '><span class="grow"><b style="font-weight:650">' + esc(l) + '</b><br><span class="small muted">' + esc(isAuto ? 'Unlocked by your experience. ' + d : d) + '</span></span><span class="knob"></span></button>'; }).join('') + '</div></section>';
     if (ui.storage !== 'db') h += '<section class="stack"><div class="section-title"><h2>Account</h2></div>' + (ui.storage === 'cloud' && Cloud.sess ? '<p class="small muted">Signed in as <b>' + esc(Cloud.sess.user.email) + '</b>. Your sessions and progress sync across your devices.</p>' : '<p class="small muted">Optional. Sign in with your email to keep your sessions and progress in your own account and open them on any phone. No password: we email you a code.</p>') + '<button class="btn outline small" data-act="acct-open" style="align-self:flex-start">' + (ui.storage === 'cloud' ? 'Manage account' : 'Sign in or create account') + '</button></section>';
@@ -1329,21 +1668,54 @@
   const summaryEnergy = (d) => Energy.estimate(S.profile, d.sum.calories, d.workSec || 0, d.elapsedSec, d.sessionRpe);
 
   // ------------------------------------------------------------------ Summary
+  /** A finisher (finished or partly done) as the summary shows it, from a player snapshot. */
+  function finisherFrom(a, long) {
+    const area = KW.AreaFinishers.areaOf(a.plan);
+    const sum = KW.Insights.summarize(a.plan, a.segDone, a.rpe || {}, a.kgOverride || {}, a.tooHard || [], a.circuitRounds || {}, S.profile.weightKg, a.setRpe || {}, a.counted || {});
+    const doneSec = KW.segmentsOf(a.plan).reduce((t, sg, i) => t + sg.seconds * (a.segDone[i] || 0), 0);
+    return { area, long, plan: a.plan, sum, elapsedSec: Math.round(a.elapsedMs / 1000), doneSec, kcal: KW.AreaFinishers.kcal(area, S.profile.weightKg, doneSec), complete: a.segDone.every((x) => x >= 0.999) };
+  }
+  function finisherOffer(d) {
+    const sore = KW.AppState.limitationsOn(S, today()).filter((l) => !(S.profile.limitations || []).includes(l)).concat(KW.AppState.recentPain(S, today()));
+    const sugg = KW.AreaFinishers.suggested(d.sum.results, sore), ord = KW.AreaFinishers.ordered(d.sum.results, sore);
+    if (!ui.finArea || !ord.includes(ui.finArea)) ui.finArea = sugg[0] || ord[0];
+    const long = !!ui.finLong;
+    return '<section class="card stack"><div class="stack-s"><h2 style="font-size:20px">A bit more work today?</h2><p class="small muted">Add a few minutes for one area. Its sets count towards your progress, and its calories are added to today\'s total.</p>' +
+      (d.sessionRpe >= 9 ? '<p class="small">You rated this session as very hard, so you\'ve done plenty today. It\'s your call.</p>' : '') + '</div>' +
+      '<div class="chips">' + ord.map((a) => { const isSore = KW.AreaFinishers.soreWith(a).some((l) => sore.includes(l));
+        return '<button class="chip" data-act="fin-area" data-v="' + a + '" aria-pressed="' + (ui.finArea === a) + '"' + (isSore ? ' style="opacity:.55"' : '') + '>' + esc(KW.AreaFinishers.name(a)) + (isSore ? ' · sore today' : sugg.includes(a) ? ' · suggested' : '') + '</button>'; }).join('') + '</div>' +
+      seg('fin-long', long ? 1 : 0, [[0, 'Short · about 5 min'], [1, 'Long · about 7 min']]) +
+      '<span class="small">About ' + KW.AreaFinishers.expectedKcal(ui.finArea, S.profile.weightKg, long) + ' kcal more</span>' +
+      (ui.finNone ? '<span class="small" style="color:var(--bad)">No safe moves for this area with your bells today. Try another area.</span>' : '') +
+      '<button class="btn outline" data-act="fin-start">Start the finisher</button></section>';
+  }
+  function resultCard(r, d, lvls) {
+    const ex = KW.get(r.exId); const f = d.fb[r.exId] || { rpe: 7, completion: 1 };
+    const logged = r.repsLogged && r.setReps && r.setReps.length;
+    const sets = logged ? r.setReps.map((n, k) => n + (r.setKgs && r.setKgs[k] != null ? ' × ' + W(r.setKgs[k]) : '')).join('  ·  ') : '';
+    return '<section class="card result"><div class="row"><b class="grow" style="font-size:16.5px">' + esc(ex.name) + '</b><span class="kg">' + W(r.kg) + '</span></div>' +
+      (logged ? '<span class="small">Sets: ' + esc(sets) + '</span>' : '') +
+      '<span class="small muted">' + r.doneReps + ' of ' + r.prescribedReps + ' planned reps' + (r.setEfforts.length ? ' · sets: ' + r.setEfforts.map((e) => (lvls.reduce((a, l) => Math.abs(l.rpe - e) < Math.abs(a.rpe - e) ? l : a)).label).join(', ') : '') + '</span>' +
+      (logged ? '' : '<div class="stack-s"><span class="label">Reps completed</span>' + seg('sum-comp:' + r.exId, f.completion, [[1, 'All'], [0.85, 'Most'], [0.5, 'Some'], [0, 'Skipped']]) + '</div>') +
+      (logged || f.completion > 0 ? '<div class="stack-s"><span class="label">How hard</span><div class="rpe">' + lvls.map((l) => '<button data-act="sum-rpe:' + r.exId + '" data-v="' + l.rpe + '" aria-pressed="' + (nearestLevel(f.rpe) === l.rpe) + '">' + l.label + '</button>').join('') + '</div></div>' : '') + '</section>';
+  }
   function viewSummary() {
     const d = ui.summary;
     const lvls = KW.Effort.levels;
+    const fin = d.finisher || null;
+    const all = d.sum.results.concat(fin ? fin.sum.results : []);
     let h = '<main class="page bare"><header class="stack-s" style="padding-top:10px"><span class="brand">' + I.bell + 'KETTLEWISE</span><h1 style="font-size:32px;font-weight:900;letter-spacing:-0.03em">Session complete</h1><p class="muted">' + esc(d.plan.title) + '</p></header>' +
-      '<div class="stats"><div class="stat"><div class="v num">' + fmtTime(d.elapsedSec) + '</div><div class="l">Time</div></div><div class="stat"><div class="v num">' + d.sum.results.reduce((a, r) => a + r.doneReps, 0) + '</div><div class="l">Reps</div></div><div class="stat"><div class="v num">' + W(d.sum.volumeKg) + '</div><div class="l">Volume</div></div></div>' +
-      (() => { const e = summaryEnergy(d); return '<section class="card stack-s"><span class="label">Calories burned</span><div style="font-size:30px;font-weight:900" class="num">≈ ' + Math.round(e.kcal / 10) * 10 + ' kcal</div>' +
-        '<span class="small">Most likely between ' + e.low + ' and ' + e.high + ' kcal</span><span class="tiny faint">From the work you actually did, any pauses, your age, sex, height and weight, and the effort you rate below.</span></section>'; })();
+      '<div class="stats"><div class="stat"><div class="v num">' + fmtTime(d.elapsedSec + (fin ? fin.elapsedSec : 0)) + '</div><div class="l">Time</div></div><div class="stat"><div class="v num">' + all.reduce((a, r) => a + r.doneReps, 0) + '</div><div class="l">Reps</div></div><div class="stat"><div class="v num">' + W(all.reduce((a, r) => a + KW.Insights.volumeOf(r), 0)) + '</div><div class="l">Volume</div></div></div>' +
+      (() => { const e = summaryEnergy(d); const fk = fin ? fin.kcal : 0; return '<section class="card stack-s"><span class="label">Calories burned</span><div style="font-size:30px;font-weight:900" class="num">≈ ' + Math.round((e.kcal + fk) / 10) * 10 + ' kcal</div>' +
+        (fin ? '<span class="small">Main session ≈ ' + e.kcal + ' kcal</span><span class="small">Finisher ≈ ' + fk + ' kcal</span>' : '') +
+        '<span class="small">Most likely between ' + (e.low + Math.round(fk * 0.75)) + ' and ' + (e.high + Math.round(fk * 1.25)) + ' kcal</span><span class="tiny faint">From the work you actually did, any pauses, your age, sex, height and weight, and the effort you rate below.</span></section>'; })();
     if (d.prs.length) h += '<section class="card tint-warm stack-s"><span class="eyebrow">Personal records</span>' + d.prs.map((p) => '<b>' + esc(p) + '</b>').join('') + '</section>';
+    if (!fin) h += finisherOffer(d);
     h += '<section class="stack-s"><div class="section-title"><h2>Rate each exercise</h2></div><p class="small muted">This is how your weights adapt. Be honest.</p></section>';
-    for (const r of d.sum.results) {
-      const ex = KW.get(r.exId); const f = d.fb[r.exId];
-      h += '<section class="card result"><div class="row"><b class="grow" style="font-size:16.5px">' + esc(ex.name) + '</b><span class="kg">' + W(r.kg) + '</span></div>' +
-        '<span class="small muted">' + r.doneReps + ' of ' + r.prescribedReps + ' reps' + (r.setEfforts.length ? ' · sets: ' + r.setEfforts.map((e) => (lvls.reduce((a, l) => Math.abs(l.rpe - e) < Math.abs(a.rpe - e) ? l : a)).label).join(', ') : '') + '</span>' +
-        '<div class="stack-s"><span class="label">Reps completed</span>' + seg('sum-comp:' + r.exId, f.completion, [[1, 'All'], [0.85, 'Most'], [0.5, 'Some'], [0, 'Skipped']]) + '</div>' +
-        (f.completion > 0 ? '<div class="stack-s"><span class="label">How hard</span><div class="rpe">' + lvls.map((l) => '<button data-act="sum-rpe:' + r.exId + '" data-v="' + l.rpe + '" aria-pressed="' + (nearestLevel(f.rpe) === l.rpe) + '">' + l.label + '</button>').join('') + '</div></div>' : '') + '</section>';
+    for (const r of d.sum.results) h += resultCard(r, d, lvls);
+    if (fin) {
+      h += '<section class="stack-s"><div class="section-title"><h2>' + esc(KW.AreaFinishers.title(fin.area)) + '</h2></div>' + (fin.complete ? '' : '<p class="small muted">Partly done</p>') + '</section>';
+      for (const r of fin.sum.results) h += resultCard(r, d, lvls);
     }
     h += '<section class="stack-s"><span class="label">Whole-session effort</span><div class="rpe">' + lvls.map((l) => '<button data-act="sum-srpe" data-v="' + l.rpe + '" aria-pressed="' + (nearestLevel(d.sessionRpe) === l.rpe) + '">' + l.label + '</button>').join('') + '</div></section>' +
       '<button class="btn big primary" data-act="sum-save">Save and finish</button><button class="btn ghost full" data-act="sum-discard">Discard session</button></main>';
@@ -1360,7 +1732,7 @@
     const focusItem = sg.kind === 'WORK' || sg.kind === 'CIRCUIT' ? sg.items[0] : (segs.slice(u.index + 1).find((s) => s.kind === 'WORK' || s.kind === 'CIRCUIT') || { items: [] }).items[0];
     const multi = Moves.of(segs, u.index);
     const focusId = multi ? Moves.shown(multi, sg, u) : focusItem ? focusItem.exId : null;
-    const key = u.index + '|' + u.running + '|' + focusId + '|' + (ui.pin || '') + '|' + JSON.stringify(u.setRpe) + '|' + (u.circuitRounds[u.index] || 0) + '|' + JSON.stringify(u.kgOverride) + '|' + S.settings.voice;
+    const key = u.index + '|' + u.running + '|' + focusId + '|' + (ui.pin || '') + '|' + JSON.stringify(u.setRpe) + '|' + JSON.stringify(u.counted || {}) + '|' + (u.circuitRounds[u.index] || 0) + '|' + JSON.stringify(u.kgOverride) + '|' + S.settings.voice;
     const secs = Math.floor((u.remainingMs + 999) / 1000);
     const left = u.remainingMs + segs.slice(u.index + 1).reduce((a, s) => a + s.seconds * 1000, 0);
     const pct = Math.max(0, Math.min(100, (1 - u.remainingMs / Math.max(1, sg.seconds * 1000)) * 100));
@@ -1397,6 +1769,7 @@
       const prev = prevIdx >= 0 ? segs[prevIdx].items[0] : null;
       if (sg.kind === 'REST' && prev && S.settings.quickRate && KW.mainIds(plan).includes(prev.exId)) {
         const cur = u.setRpe[prevIdx];
+        info += setLog(prevIdx, prev);
         info += '<div class="stack-s" style="margin-top:6px;align-items:center"><span class="small" style="font-weight:700">How was that set of ' + esc(exName(prev.exId)) + '?</span><div class="rate">' +
           KW.Effort.levels.map((l) => '<button class="chip" data-act="p-rate" data-v="' + l.rpe + '" data-i="' + prevIdx + '" data-ex="' + prev.exId + '" aria-pressed="' + (cur === l.rpe) + '">' + l.label + '</button>').join('') + '</div>' +
           (ui.advice && ui.advice.idx === prevIdx ? (ui.advice.kind === 'lowered' ? '<b style="color:var(--rest)">Next sets: ' + W(ui.advice.kg) + '</b>' : '<button class="btn outline small" data-act="p-up" data-ex="' + prev.exId + '" data-v="' + ui.advice.kg + '">Go up to ' + W(ui.advice.kg) + ' for the next sets</button>') : '') + '</div>';
@@ -1477,6 +1850,8 @@
     else if (s.type === 'assess') inner = sheetAssess(s);
     else if (s.type === 'pain') inner = sheetPain(s);
     else if (s.type === 'account') inner = sheetAccount();
+    else if (s.type === 'builder') inner = sheetBuilder(s);
+    else if (s.type === 'glossary') inner = sheetGlossary();
     el.innerHTML = '<div class="scrim" data-act="sheet-close"></div><div class="sheet" role="dialog" aria-modal="true"><div class="grabber"></div><div class="sheet-in">' + inner + '</div></div>';
     afterSheet();
   }
@@ -1550,7 +1925,11 @@
     let h = sheetTop(log.title, dateOf(log.epochDay, { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' }));
     h += '<div class="stats"><div class="stat"><div class="v num">' + fmtTime(log.elapsedSeconds) + '</div><div class="l">Time</div></div><div class="stat"><div class="v num">' + W(log.volumeKg) + '</div><div class="l">Volume</div></div><div class="stat"><div class="v num">' + (log.sessionRpe || '–') + '</div><div class="l">Effort</div></div></div>';
     if (log.prs && log.prs.length) h += '<div class="card tint-warm stack-s">' + log.prs.map((p) => '<b>' + esc(p) + '</b>').join('') + '</div>';
-    h += '<div class="card"><div class="list">' + log.results.map((r) => '<div class="li"><span class="grow stack-s" style="gap:1px"><b style="font-weight:700">' + esc(exName(r.exId)) + '</b><span class="small muted">' + (r.skipped ? 'Skipped' : r.doneReps + ' of ' + r.prescribedReps + ' reps' + (r.rpe ? ' · effort ' + r.rpe : '')) + '</span></span><span class="kg">' + (r.kg != null ? W(r.kg) : '') + '</span></div>').join('') + '</div></div>';
+    if (log.calories) h += '<div class="card flat stack-s"><b>≈ ' + Math.round(log.calories / 10) * 10 + ' kcal</b>' + (log.finisher ? '<span class="small">Main session ≈ ' + (log.calories - log.finisher.calories) + ' kcal</span><span class="small">Finisher ≈ ' + log.finisher.calories + ' kcal · ' + esc(KW.AreaFinishers.name(log.finisher.area)) + ' · ' + fmtTime(log.finisher.elapsedSeconds) + '</span>' : '') + '</div>';
+    const finIds = log.finisher ? log.finisher.exerciseIds || [] : [];
+    h += '<div class="card"><div class="list">' + log.results.map((r) => '<div class="li"><span class="grow stack-s" style="gap:1px"><b style="font-weight:700">' + esc(exName(r.exId)) + '</b><span class="small muted">' + (r.skipped ? 'Skipped' : r.doneReps + ' of ' + r.prescribedReps + ' reps' + (r.rpe ? ' · effort ' + r.rpe : '')) + '</span>' +
+      (r.setReps && r.setKgs && r.setReps.length && r.setReps.length === r.setKgs.length ? '<span class="tiny faint">' + r.setReps.map((n, k) => n + ' × ' + W(r.setKgs[k])).join('  ·  ') + '</span>' : '') +
+      (finIds.includes(r.exId) ? '<span class="tiny" style="color:var(--work);font-weight:700">' + esc(KW.AreaFinishers.title(log.finisher.area)) + '</span>' : '') + '</span><span class="kg">' + (r.kg != null ? W(r.kg) : '') + '</span></div>').join('') + '</div></div>';
     h += '<button class="btn danger small" style="align-self:flex-start" data-act="sess-del" data-v="' + esc(log.id) + '">Delete this session</button>';
     return h;
   }
@@ -1763,10 +2142,16 @@
     }
     const imp = $('#import-file');
     if (imp) imp.addEventListener('change', () => importBackup(imp.files && imp.files[0]));
+    const ph = $('#photo-file');
+    if (ph) ph.addEventListener('change', async () => { const f = ph.files && ph.files[0]; if (!f) return; try { await Photos.add(f); toast('Photo added.'); } catch (e) { toast('Could not add that photo.'); } const y = window.scrollY; render(); window.scrollTo(0, y); });
   }
   function afterSheet() {
     const s = ui.sheet; if (!s) return;
     Views.thumbs($('#sheet'));
+    if (s.type === 'builder') {
+      const nm = $('#b-name'); if (nm) nm.addEventListener('input', () => { s.draft.name = nm.value.slice(0, 30); });
+      const bq = $('#b-q'); if (bq) bq.addEventListener('input', () => { s.q = bq.value; const pos = bq.selectionStart; renderSheetKeep(); const n = $('#b-q'); if (n) { n.focus(); try { n.setSelectionRange(pos, pos); } catch (e) { /* ignore */ } } });
+    }
     if (s.type === 'ex') {
       const cv = $('#ex-canvas');
       const clip = Views.clipFor(s.id);
@@ -1823,9 +2208,11 @@
     download('kettlewise-backup-' + new Date().toISOString().slice(0, 10) + '.json', JSON.stringify(data), 'application/json');
   }
   function exportCsv() {
-    const rows = ['date,session,exercise,kg,prescribed_reps,done_reps,rpe,completion,skipped,session_minutes,calories_estimate,volume_kg,set_efforts'];
+    const rows = ['date,session,exercise,kg,prescribed_reps,done_reps,rpe,completion,skipped,session_minutes,calories_estimate,volume_kg,set_efforts,counted_reps,peak_speed_ms,part,finisher_calories,set_reps,set_kg'];
     for (const s of S.sessions) for (const r of s.results) {
-      rows.push([new Date(s.epochDay * DAY).toISOString().slice(0, 10), s.title.replace(/,/g, ' '), exName(r.exId).replace(/,/g, ' '), r.kg != null ? r.kg : '', r.prescribedReps, r.doneReps, r.rpe != null ? r.rpe : '', r.completion.toFixed(2), r.skipped, Math.floor(s.elapsedSeconds / 60), s.calories, s.volumeKg.toFixed(1), (r.setEfforts || []).join(' ')].join(','));
+      rows.push([new Date(s.epochDay * DAY).toISOString().slice(0, 10), s.title.replace(/,/g, ' '), exName(r.exId).replace(/,/g, ' '), r.kg != null ? r.kg : '', r.prescribedReps, r.doneReps, r.rpe != null ? r.rpe : '', r.completion.toFixed(2), r.skipped, Math.floor(s.elapsedSeconds / 60), s.calories, s.volumeKg.toFixed(1), (r.setEfforts || []).join(' '),
+        r.countedReps != null ? r.countedReps : '', r.peakSpeed != null ? r.peakSpeed.toFixed(2) : '', s.finisher && (s.finisher.exerciseIds || []).includes(r.exId) ? 'finisher' : 'main',
+        s.finisher ? s.finisher.calories : '', (r.setReps || []).join(' '), (r.setKgs || []).join(' ')].join(','));
     }
     download('kettlewise-history.csv', rows.join('\n') + '\n', 'text/csv');
   }
@@ -1911,6 +2298,24 @@
       case 'today-less': S.settings.todayFull = false; Store.save('core'); render(); break;
       case 'pass-ok': ui.lastPassed = []; render(); break;
       case 'guide-open': ui.sheet = { type: 'guide' }; renderSheet(); break;
+      case 'glossary-open': ui.sheet = { type: 'glossary' }; renderSheet(); break;
+      case 'b-list': ui.sheet = { type: 'builder', mode: 'list' }; renderSheet(); break;
+      case 'b-new': ui.sheet = { type: 'builder', mode: 'edit', draft: { id: 'c-' + Date.now(), isNew: true, name: '', minutes: KW.SessionLength.normalize(S.profile.preferredMinutes), format: 'STRENGTH', main: [], warm: [], cool: [], ownWarm: false, ownCool: false } }; renderSheet(); break;
+      case 'b-edit': { const c = (S.customs || []).find((x) => x.id === v); if (!c) break; ui.sheet = { type: 'builder', mode: 'edit', draft: { id: c.id, isNew: false, name: c.name, minutes: KW.SessionLength.normalize(c.minutes), format: c.format, main: c.main.slice(), warm: (c.warm || []).slice(), cool: (c.cool || []).slice(), ownWarm: !!(c.warm && c.warm.length), ownCool: !!(c.cool && c.cool.length) } }; renderSheet(); break; }
+      case 'b-mine': { const r = readyList().find((x) => x.id === v); if (!r) break; const c = readyToCustom(r); saveCustom(c); ui.sheet = { type: 'builder', mode: 'edit', draft: { id: c.id, isNew: false, name: c.name, minutes: c.minutes, format: c.format, main: c.main, warm: [], cool: [], ownWarm: false, ownCool: false } }; renderSheet(); break; }
+      case 'b-use': { const c = (S.customs || []).find((x) => x.id === v); if (c && !S.active) useCustom(c); break; }
+      case 'b-min': ui.sheet.draft.minutes = +v; renderSheetKeep(); break;
+      case 'b-fmt': ui.sheet.draft.format = v; renderSheetKeep(); break;
+      case 'b-up': case 'b-down': { const m = ui.sheet.draft.main, i = +v, j = act === 'b-up' ? i - 1 : i + 1; if (j < 0 || j >= m.length) break; [m[i], m[j]] = [m[j], m[i]]; renderSheetKeep(); break; }
+      case 'b-remove': { const d = ui.sheet.draft, l = el.dataset.list; d[l] = d[l].filter((x) => x !== v); renderSheetKeep(); break; }
+      case 'b-own-warm': { const d = ui.sheet.draft; d.ownWarm = !d.ownWarm; if (d.ownWarm && !d.warm.length) d.warm = KW.Customs.autoWarm(S, d.main); renderSheetKeep(); break; }
+      case 'b-own-cool': { const d = ui.sheet.draft; d.ownCool = !d.ownCool; if (d.ownCool && !d.cool.length) d.cool = KW.Customs.autoCool(S, d.main); renderSheetKeep(); break; }
+      case 'b-pick': ui.sheet.picking = v; ui.sheet.q = ''; renderSheet(); break;
+      case 'b-pick-close': ui.sheet.picking = null; renderSheet(); break;
+      case 'b-add': { const d = ui.sheet.draft; d[ui.sheet.picking].push(v); ui.sheet.picking = null; renderSheet(); break; }
+      case 'b-save': case 'b-save-use': { const c = builderDraft(ui.sheet.draft); saveCustom(c); if (act === 'b-save-use' && !S.active) useCustom(c); else { ui.sheet = { type: 'builder', mode: 'list' }; renderSheet(); render(); toast('Saved.'); } break; }
+      case 'b-delete': { const id = ui.sheet.draft.id; confirmDialog('Delete this session?', '', 'Delete', () => { S.customs = (S.customs || []).filter((x) => x.id !== id); Store.save('core'); ui.sheet = { type: 'builder', mode: 'list' }; renderSheet(); render(); }, true); break; }
+      case 'b-harder': { const [a, b] = v.split('|'); const c = (S.customs || []).find((x) => x.id === S.plan.customId); if (!c) break; c.main = c.main.map((x) => (x === a ? b : x)); saveCustom(c); generate({ minutes: c.minutes, custom: c }); render(); toast('Swapped in ' + exName(b) + '.'); break; }
       case 'guide-skip': S.settings.guideSeen = true; Store.save('core'); render(); break;
       case 'guide-done': { const first = S.plan && !S.active && !S.sessions.length; S.settings.guideSeen = true; Store.save('core'); ui.sheet = null; render(); if (first) Actions.startSession(); break; }
       case 'review-yes': case 'review-no': {
@@ -1967,6 +2372,7 @@
       case 'ready': {
         if (v.startsWith('preset:')) { const p = KW.D.presets.find((x) => 'preset:' + x.id === v); generate({ minutes: S.profile.preferredMinutes, focus: p.focus, intensity: p.intensity, format: p.format, preferred: p.preferred, presetId: p.id }); }
         else generate({ presetId: v });
+        if (ui.sheet) { ui.sheet = null; renderSheet(); } ui.tab = 'today';
         render(); window.scrollTo({ top: 0, behavior: 'smooth' }); toast('Today is now ' + S.plan.title + '.'); break;
       }
       case 'ex': ui.sheet = { type: 'ex', id: v, plan: el.dataset.plan === '1' }; loadClips(); renderSheet(); break;
@@ -2052,6 +2458,12 @@
       case 'p-end': confirmDialog('End the session now?', 'Everything you\'ve done so far is kept for rating.', 'End session', () => Actions.endEarly()); break;
       case 'p-easier': { const m = Actions.easier(v); renderPlayerView(true); toast(m); break; }
       case 'p-swap': { const was = Player.u.running; Player.pause(); ui.sheet = { type: 'swap', id: v, inSession: true, wasRunning: was }; renderSheet(); break; }
+      case 'p-reps': { const u = Player.u, i = +el.dataset.i, planned = +el.dataset.p; u.counted = u.counted || {};
+        const curReps = u.counted[i] ? u.counted[i].reps : planned; u.counted[i] = { reps: Math.max(0, curReps + (+v)), speeds: [] }; Player.persist(); renderPlayerView(true); break; }
+      case 'p-setkg': { // the set just done and every later set of this exercise use the chosen bell (Android: setWeightFrom)
+        if (v === '' || v == null) break; const u = Player.u, kg = +v, id = el.dataset.ex, i = +el.dataset.i;
+        if (u.kgOverride[id] != null) { u.plan = withKg(u.plan, id, -1, u.kgOverride[id]); delete u.kgOverride[id]; }
+        u.plan = withKg(u.plan, id, i - 1, kg); ui.advice = null; Player.persist(); renderPlayerView(true); break; }
       case 'p-rate': { const adv = Actions.rateSet(+el.dataset.i, el.dataset.ex, +v); ui.advice = adv ? Object.assign({ idx: +el.dataset.i }, adv) : null; renderPlayerView(true); break; }
       case 'p-pin': ui.pin = ui.pin === v ? null : v; renderPlayerView(true); break;
       case 'p-kg': { // from this set on, like the Android app; an earlier "Too hard" override is folded into the plan first
@@ -2065,6 +2477,16 @@
       case 'sum-srpe': ui.summary.sessionRpe = +v; Store.writeLocal(); rerenderSummary(); break;
       case 'sum-save': Actions.saveSession(); break;
       case 'review-pending': Actions.reviewPending(); break;
+      case 'strength-ex': ui.strengthEx = v; { const y = window.scrollY; render(); window.scrollTo(0, y); } break;
+      case 'body-save': saveBody(); break;
+      case 'photo-open': ui.photoView = { index: +v, compare: null, picking: false }; renderPhotoViewer(); break;
+      case 'pv-close': ui.photoView = null; renderPhotoViewer(); break;
+      case 'pv-compare': if (ui.photoView.compare) ui.photoView.compare = null; else ui.photoView.picking = !ui.photoView.picking; renderPhotoViewer(); break;
+      case 'pv-pick': ui.photoView.compare = v; ui.photoView.picking = false; renderPhotoViewer(); break;
+      case 'pv-delete': { const p = (Photos.list || [])[ui.photoView.index]; if (!p) break; confirmDialog('Delete this photo?', 'It is removed from this device and cannot be brought back.', 'Delete', async () => { await Photos.remove(p.id); if (!(Photos.list || []).length) ui.photoView = null; renderPhotoViewer(); render(); }, true); break; }
+      case 'fin-long': ui.finLong = v === '1'; rerenderSummary(); break;
+      case 'fin-area': ui.finArea = v; ui.finNone = false; rerenderSummary(); break;
+      case 'fin-start': ui.finNone = !Actions.startFinisher(ui.finArea, !!ui.finLong); if (ui.finNone) rerenderSummary(); break;
       case 'sum-discard': confirmDialog('Discard this session?', 'Nothing from it is logged and your weights stay as they were.', 'Discard', () => Actions.discardSession(), true); break;
     }
   });
