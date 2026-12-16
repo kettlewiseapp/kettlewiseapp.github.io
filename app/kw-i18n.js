@@ -92,6 +92,7 @@
     [/^Rounds: (\d+)$/, 'Rondas: $1'],
     [/^≈ (\d+) kcal$/, '≈ $1 kcal'],
     [/^Most likely between (\d+) and (\d+) kcal$/, 'Lo más probable, entre $1 y $2 kcal'],
+    [/^Started (.+)\. Your results are kept until you save or discard it\.$/, 'Empezada el $1. Tus resultados se guardan hasta que la guardes o la descartes.'],
     [/^(\d+) strict presses each side$/, '$1 presses estrictos por lado'],
     [/^(\d+) rows each side$/, '$1 remos por lado'],
     [/^(\d+) (.+) each side$/, '$1 $2 por lado'],

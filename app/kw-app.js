@@ -186,7 +186,7 @@
     readLocal() { try { const s = localStorage.getItem(Store.LS); return s ? JSON.parse(s) : null; } catch (e) { return null; } },
     writeLocal() { try { localStorage.setItem(Store.LS, JSON.stringify(S)); } catch (e) { /* storage full or blocked */ } },
     core() {
-      const { progress, sessions, plan, active, ...rest } = S;
+      const { progress, sessions, plan, active, pending, ...rest } = S;  // pending: an unsaved summary stays on this device
       return rest;
     },
     async connect() {
@@ -637,11 +637,14 @@
       const fb = {};
       for (const r of sum.results) {
         const comp = r.skipped ? 0 : r.completion >= KW.f32(0.95) ? 1 : r.completion >= KW.f32(0.7) ? 0.85 : 0.5;
-        fb[r.exId] = { rpe: u.rpe[r.exId] != null ? u.rpe[r.exId] : r.tooHard ? 9 : 7, completion: comp };
+        // effort starts from the quick rating or the ratings given between sets; the reps answer from what was done
+        fb[r.exId] = { rpe: r.rpe != null ? r.rpe : r.tooHard ? 9 : 7, completion: comp, start: comp };
       }
       const workSec = KW.segmentsOf(u.plan).reduce((a, sg, i) => a + sg.seconds * (u.segDone[i] || 0), 0);
       ui.summary = { workSec, plan: u.plan, sum, prs, elapsedSec: Math.round(u.elapsedMs / 1000), startedAt: u.startedAt, completed: KW.segmentsOf(u.plan).every((s, i) => u.segDone[i] >= 0.999 || u.plan.blocks.some((b) => b.format === 'COOLDOWN' && b.segments.includes(s))), fb, sessionRpe: 7 };
       ui.player = null;
+      // kept on this device until saved or discarded: a reload or a closed tab on the summary loses nothing
+      S.pending = ui.summary; ui.summary.savedAt = Date.now();
       S.active = null; Store.save('live', 0);
       render(); window.scrollTo(0, 0);
     },
@@ -651,6 +654,9 @@
       const st = S; const t = today();
       const results = data.sum.results.map((r) => {
         const f = data.fb[r.exId]; if (!f) return r;
+        // the reps done stay as counted unless the answer was changed on this screen
+        const changed = f.start != null && Math.abs(f.completion - f.start) > 0.001;
+        if (!changed && f.start != null) return Object.assign({}, r, { rpe: f.rpe });
         return Object.assign({}, r, { rpe: f.rpe, completion: KW.f32(f.completion), skipped: f.completion <= 0, doneReps: Math.trunc(r.prescribedReps * f.completion) });
       });
       const progress = Object.assign({}, st.progress);
@@ -669,7 +675,7 @@
       };
       S.progress = progress;
       S.sessions = S.sessions.concat([log]);
-      S.active = null; S.plan = null;
+      S.active = null; S.plan = null; S.pending = null;
       if (S.enrollment && S.enrollment.programId === data.plan.programId) S.enrollment = Object.assign({}, S.enrollment, { sessionsDone: S.enrollment.sessionsDone + 1 });
       S.seen = Array.from(new Set(S.seen.concat(KW.allIds(data.plan))));
       if (KW.Insights.fatigued(S)) S.deloadUntilDay = t + 6;
@@ -693,7 +699,8 @@
       const msg = passed.length ? 'Saved. Skill passed: ' + passed.map((x) => x.title).join(', ') + '.' : failedTests.length ? 'Saved. The test-out fell short, so it is now practice towards the full bar.' : badges.length ? 'Saved. New badge: ' + badges.map((b) => b.title).join(', ') + '.' : data.prs.length ? 'Saved. ' + data.prs[0] + '.' : 'Saved. Your next session adapts to how this one went.';
       toast(msg);
     },
-    discardSession() { ui.summary = null; S.active = null; Store.save('live', 0); ui.tab = 'today'; render(); },
+    discardSession() { ui.summary = null; S.pending = null; S.active = null; Store.save('live', 0); ui.tab = 'today'; render(); },
+    reviewPending() { if (!S.pending) return; ui.summary = S.pending; render(); window.scrollTo(0, 0); },
     practiseTrack(id) {
       const t = KW.SkillTracks.byId(id); if (!t) return;
       if (!S.practiceTracks.includes(id)) S.practiceTracks = S.practiceTracks.concat([id]);
@@ -962,6 +969,12 @@
     const greet = S.profile.name ? 'Hi ' + esc(S.profile.name) : dateOf(t, { weekday: 'long', day: 'numeric', month: 'long' });
     let html = '<main class="page"><header class="topbar"><div class="stack-s"><span class="brand">' + I.bell + 'KETTLEWISE</span><h1>' + greet + '</h1></div>' + streakChip() + '</header>';
     if (ui.storageNote) html += '<div class="card tint-warm small">' + esc(ui.storageNote) + '</div>';
+    if (S.pending && !ui.summary) {
+      const at = new Date(S.pending.startedAt || S.pending.savedAt || Date.now());
+      html += '<section class="card tint-work stack"><div><span class="eyebrow">Unsaved session</span><h2 style="font-size:21px;margin-top:4px">' + esc(S.pending.plan.title) + '</h2></div>' +
+        '<p class="small">Started ' + esc(at.toLocaleDateString(undefined, { weekday: 'long' }) + ' ' + at.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' })) + '. Your results are kept until you save or discard it.</p>' +
+        '<div class="row"><button class="btn primary grow" data-act="review-pending">Review and save</button><button class="btn outline" data-act="sum-discard">Discard</button></div></section>';
+    }
     if (S.active) {
       html += '<section class="card tint-work stack"><div><span class="eyebrow">Paused session</span><h2 style="font-size:21px;margin-top:4px">' + esc(S.active.plan.title) + '</h2></div>' +
         '<div class="row"><button class="btn primary grow" data-act="resume">' + I.play + 'Carry on</button><button class="btn outline" data-act="drop-active">End it</button></div></section>';
@@ -979,7 +992,7 @@
     if (KW.Planner.blockDone(S, t)) html += blockCard();
     if (S.plan && !S.active) html += readyCard();
     if (S.plan && !S.active) html += soreCard();
-    if (S.plan) html += planCard(S.plan);
+    if (S.plan && !S.pending) html += planCard(S.plan);
     if (S.onboarded) html += weekStrip();
     if (S.plan && !simple) html += optionsCard();
     if (!simple) html += readyMade();
@@ -2047,10 +2060,11 @@
         u.plan = withKg(u.plan, id, u.index - 1, kg); ui.advice = null; Player.persist(); renderPlayerView(true); toast('Weight: ' + W(kg) + ' from this set on'); break; }
       case 'p-up': { const u = Player.u; u.plan = withKg(u.plan, el.dataset.ex, u.index - 1, +v); if (u.kgOverride[el.dataset.ex] != null) u.kgOverride[el.dataset.ex] = +v; ui.advice = null; Player.persist(); renderPlayerView(true); toast('Next sets: ' + W(+v)); break; }
       // summary
-      case 'sum-comp': ui.summary.fb[arg].completion = +v; rerenderSummary(); break;
-      case 'sum-rpe': ui.summary.fb[arg].rpe = +v; rerenderSummary(); break;
-      case 'sum-srpe': ui.summary.sessionRpe = +v; rerenderSummary(); break;
+      case 'sum-comp': ui.summary.fb[arg].completion = +v; Store.writeLocal(); rerenderSummary(); break;
+      case 'sum-rpe': ui.summary.fb[arg].rpe = +v; Store.writeLocal(); rerenderSummary(); break;
+      case 'sum-srpe': ui.summary.sessionRpe = +v; Store.writeLocal(); rerenderSummary(); break;
       case 'sum-save': Actions.saveSession(); break;
+      case 'review-pending': Actions.reviewPending(); break;
       case 'sum-discard': confirmDialog('Discard this session?', 'Nothing from it is logged and your weights stay as they were.', 'Discard', () => Actions.discardSession(), true); break;
     }
   });

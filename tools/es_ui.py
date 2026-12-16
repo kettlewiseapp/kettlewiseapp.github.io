@@ -334,6 +334,8 @@ ES = {
 "Passed": "Superada",
 "Pause": "Pausa",
 "Paused session": "Sesión en pausa",
+"Unsaved session": "Sesión sin guardar",
+"Review and save": "Revisar y guardar",
 "Personal records": "Récords personales",
 "Pick": "Elegir",
 "Pick how long you want to train. A 3-minute warm-up and a 2-minute cool-down are added on top, and every session fits its time exactly.": "Elige cuánto quieres entrenar. Se añaden un calentamiento de 3 minutos y una vuelta a la calma de 2, y cada sesión se ajusta exactamente a su tiempo.",
